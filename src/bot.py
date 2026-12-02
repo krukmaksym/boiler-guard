@@ -273,8 +273,8 @@ def battery_line(soc, watts, duration=None, full_seconds=None, empty_seconds=Non
     """'🔋 Батарея 80%, заряджається: 1200 Вт, до 100% ≈ 1 год 40 хв'; either part may be
     unknown (None). A full battery isn't "charging": the inverter only tops it up (Deye's
     app shows "Static"). duration: (seconds, exact) of charging or discharging, if known;
-    it's shown only when the time to 100% (full_seconds) or to empty_percent
-    (empty_seconds) isn't."""
+    while charging it's shown only when the time to 100% (full_seconds) isn't. While
+    discharging, empty_seconds: the time to empty_percent (a whole percent)."""
     parts = [f"🔋 Батарея {soc:.0f}%" if soc is not None else "🔋 Батарея"]
     state = logic.battery_state(soc, watts)
     since = for_text(duration)
@@ -286,7 +286,7 @@ def battery_line(soc, watts, duration=None, full_seconds=None, empty_seconds=Non
         parts.append(f"заряджається{since}: {-watts:.0f} Вт")
     elif state == "discharging" and empty_seconds is not None and empty_percent is not None:
         left = logic.duration_text(empty_seconds)
-        parts.append(f"розряджається: {watts:.0f} Вт, до {empty_percent:.0f}% ≈ {left}")
+        parts.append(f"розряджається{since}: {watts:.0f} Вт, до {empty_percent}% ≈ {left}")
     elif state == "discharging":
         parts.append(f"розряджається{since}: {watts:.0f} Вт")
     elif state == "idle":

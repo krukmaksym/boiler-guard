@@ -458,7 +458,15 @@ class DeyeTokenTest(unittest.TestCase):
 class TimeToFullTest(unittest.TestCase):
     def test_missing_ah_over_the_charging_current(self):
         self.assertAlmostEqual(logic.time_to_full(93.0, -1036.0, 100.0, -19.09), 7 / 19.09 * 3600)  # ~22 min
-        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, 20.0), 3600)  # either sign
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, -20.0, 50.0), 3600)
+
+    def test_a_current_out_of_step_with_the_power_is_ignored(self):
+        computed = 20 / (1000 / 50) * 3600  # the power over the voltage
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, 20.0, 50.0), computed)  # wrong sign
+        self.assertAlmostEqual(
+            logic.time_to_full(80.0, -1000.0, 100.0, -0.2, 50.0), computed
+        )  # far too small
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, -60.0, 50.0), computed)  # far too big
 
     def test_without_the_current_the_power_over_the_voltage(self):
         self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, None, 50.0), 3600)
@@ -477,7 +485,12 @@ class TimeToFullTest(unittest.TestCase):
 class TimeToEmptyTest(unittest.TestCase):
     def test_ah_left_over_the_discharging_current(self):
         self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, 20.0), 3 * 3600)
-        self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, -20.0), 3 * 3600)  # either sign
+        self.assertAlmostEqual(
+            logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, 0.2, 50.0), 3 * 3600
+        )  # out of step
+        self.assertAlmostEqual(
+            logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, -20.0, 50.0), 3 * 3600
+        )  # wrong sign
         self.assertAlmostEqual(logic.time_to_empty(60.0, 1024.0, 100.0, 0.0), 3 * 3600)  # nominal 51.2 V
 
     def test_none_unless_discharging_above_the_cut_off(self):

@@ -459,13 +459,13 @@ class Default(WorkerEntrypoint):
 
     def battery_empty_percent(self):
         """BATTERY_EMPTY_PERCENT: the charge at which the inverter stops running the house
-        from the battery (Deye's "Shutdown"), for /status's time to it; the default when
-        unset or not 0-99."""
+        from the battery (Deye's "Shutdown"), for /status's time to it: a whole percent,
+        0-99; the default when unset or anything else."""
         try:
-            value = float(self.var("BATTERY_EMPTY_PERCENT", BATTERY_EMPTY_PERCENT))
+            value = int(self.var("BATTERY_EMPTY_PERCENT", BATTERY_EMPTY_PERCENT))
         except ValueError:
-            return float(BATTERY_EMPTY_PERCENT)
-        return value if 0 <= value < 100 else float(BATTERY_EMPTY_PERCENT)
+            return int(BATTERY_EMPTY_PERCENT)
+        return value if 0 <= value <= 99 else int(BATTERY_EMPTY_PERCENT)
 
     def boiler_watts(self, voltage=None):
         """The boiler's heating power at this grid voltage: BOILER_WATTS is its power at
@@ -848,6 +848,7 @@ class Default(WorkerEntrypoint):
                 run.get("battery_current"),
                 run.get("battery_voltage"),
             ),
+            # Only off grid: on grid Deye stops discharging at its higher "Low Batt".
             "empty_seconds": logic.time_to_empty(
                 run.get("soc"),
                 run.get("battery"),
@@ -855,7 +856,9 @@ class Default(WorkerEntrypoint):
                 self.battery_empty_percent(),
                 run.get("battery_current"),
                 run.get("battery_voltage"),
-            ),
+            )
+            if logic.grid_presence(run.get("voltage")) == "absent" or logic.relay_open(run.get("relay"))
+            else None,
             "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),
             "power": power,

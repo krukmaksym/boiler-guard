@@ -488,10 +488,20 @@ def battery_direction(soc, watts):
     return state if state in ("charging", "discharging") else None
 
 
+CURRENT_MATCH_RATIO = 2.0  # Deye's current times the voltage may differ from its power by this factor
+
+
 def _battery_current(watts, amps, volts):
-    """The battery current (A, unsigned): Deye's measured one, else the power over the
-    battery voltage (volts, else the nominal pack voltage)."""
-    return abs(amps) if amps else abs(watts) / (volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS)
+    """The battery current (A, unsigned): Deye's measured one when it agrees with the
+    power (same sign, Deye's: negative while charging, and current x voltage within
+    CURRENT_MATCH_RATIO of it; a reading taken as the load jumps may not), else the
+    power over the battery voltage (volts, else the nominal pack voltage)."""
+    volts = volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS
+    computed = abs(watts) / volts
+    if amps and (amps > 0) == (watts > 0):
+        if 1 / CURRENT_MATCH_RATIO <= abs(amps) / computed <= CURRENT_MATCH_RATIO:
+            return abs(amps)
+    return computed
 
 
 def time_to_full(soc, watts, capacity_ah, amps=None, volts=None):
