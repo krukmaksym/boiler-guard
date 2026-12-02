@@ -161,6 +161,8 @@ class Reading(NamedTuple):
     problem: tuple | None = None
     battery_voltage: float | None = None  # V
     grid_power: float | None = None  # W drawn from the grid
+    grid_current: float | None = None  # A on the grid input, as Deye measures it
+    battery_capacity_ah: float | None = None  # the battery's rated capacity
 
 
 def device_readings(
@@ -174,6 +176,8 @@ def device_readings(
     relay_key="GridRelayStatus",
     battery_voltage_key="BatteryVoltage",
     grid_power_key="TotalGridPower",
+    grid_current_key="GridCurrentL1L2",
+    battery_capacity_key="BatteryRatedCapacity",
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
@@ -190,11 +194,21 @@ def device_readings(
         problem=problem,
         battery_voltage=_reading(device, battery_voltage_key),
         grid_power=_reading(device, grid_power_key),
+        grid_current=_reading(device, grid_current_key),
+        battery_capacity_ah=_reading(device, battery_capacity_key),
     )
 
 
 NOMINAL_BATTERY_VOLTS = 51.2  # a 16-cell LiFePO4 pack, when Deye doesn't report the voltage
 INVERTER_EFFICIENCY = 0.95  # battery W per backup-output W, roughly, at these loads
+
+
+def battery_capacity_wh(capacity_ah, fallback_wh=None):
+    """The battery's capacity in Wh: Deye's rated Ah at the nominal pack voltage (a full
+    charge's energy is quoted at it: 100 Ah x 51.2 V = 5120 Wh), else fallback_wh."""
+    if capacity_ah is not None and capacity_ah > 0:
+        return capacity_ah * NOMINAL_BATTERY_VOLTS
+    return fallback_wh
 
 
 def battery_amps(load_watts, battery_volts=None):

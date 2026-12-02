@@ -261,6 +261,12 @@ class StatusMessageTest(unittest.TestCase):
         self.assertNotIn("🔌", bot.status_message(0.0, "off", 80.0, grid_power=3.0))  # an outage
         self.assertNotIn("🔌", bot.status_message(230.0, "on", 80.0))  # unknown
 
+    def test_grid_line_prefers_deyes_measured_current(self):
+        text = bot.status_message(215.2, "on", 93.0, grid_power=1173.0, grid_current=5.54)
+        self.assertIn("🔌 Споживання з мережі: 1173 Вт (≈6 А)", text)  # computed: 1173 / 215.2 = 5.45
+        computed = bot.status_message(215.2, "on", 93.0, grid_power=1173.0)
+        self.assertIn("🔌 Споживання з мережі: 1173 Вт (≈5 А)", computed)
+
     def test_inverter_own_use_line(self):
         def text(voltage=230.0, **kwargs):
             return bot.status_message(voltage, "on", 62.0, **kwargs)

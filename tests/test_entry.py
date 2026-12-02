@@ -497,6 +497,15 @@ class VoltageCooldownTest(EntryTestCase):
         worker.env.BATTERY_CAPACITY_WH = "lots"
         self.assertIsNone((await worker.status_snapshot(run))["full_seconds"])
 
+    async def test_capacity_and_grid_current_come_from_deye(self):
+        worker = self.worker()
+        worker.env.BATTERY_CAPACITY_WH = "10240"  # only a fallback
+        run = {"voltage": 215.2, "soc": 93.0, "battery": -1036.0, "grid_power": 1173.0}
+        run.update(grid_current=5.54, battery_capacity_ah=100.0)
+        snapshot = await worker.status_snapshot(run)
+        self.assertEqual(snapshot["grid_current"], 5.54)
+        self.assertAlmostEqual(snapshot["full_seconds"], 0.07 * 5120 / 1036 * 3600)  # ~21 min
+
     async def test_refused_on_in_the_dead_band_names_the_threshold(self):
         worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF})
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(209.0, relay="Pull-in"))

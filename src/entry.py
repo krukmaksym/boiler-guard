@@ -457,14 +457,16 @@ class Default(WorkerEntrypoint):
         energy = logic.plug_energy(data, channel) if state == logic.ON else None
         await self.track(boiler={"state": state, "certain": switched, "wh": energy})
 
-    def battery_capacity_wh(self):
-        """BATTERY_CAPACITY_WH, for /status's time to a full battery; None when unset or
-        not a positive number (then no estimate is shown)."""
+    def battery_capacity_wh(self, capacity_ah=None):
+        """For /status's time to a full battery: Deye's rated capacity (Ah) when it
+        reports one, else BATTERY_CAPACITY_WH; None when neither is a positive number
+        (then no estimate is shown)."""
         try:
             value = float(self.var("BATTERY_CAPACITY_WH", ""))
         except ValueError:
-            return None
-        return value if math.isfinite(value) and value > 0 else None
+            value = None
+        fallback = value if value is not None and math.isfinite(value) and value > 0 else None
+        return logic.battery_capacity_wh(capacity_ah, fallback)
 
     def boiler_watts(self, voltage=None):
         """The boiler's heating power at this grid voltage: BOILER_WATTS is its power at
@@ -609,6 +611,8 @@ class Default(WorkerEntrypoint):
             relay_key=self.var("GRID_RELAY_KEY", "GridRelayStatus"),
             battery_voltage_key=self.var("BATTERY_VOLTAGE_KEY", "BatteryVoltage"),
             grid_power_key=self.var("GRID_POWER_KEY", "TotalGridPower"),
+            grid_current_key=self.var("GRID_CURRENT_KEY", "GridCurrentL1L2"),
+            battery_capacity_key=self.var("BATTERY_CAPACITY_KEY", "BatteryRatedCapacity"),
             max_age_seconds=max_age,
         )
 
@@ -836,8 +840,9 @@ class Default(WorkerEntrypoint):
             "load": run.get("load"),
             "load_amps": logic.battery_amps(run.get("load"), run.get("battery_voltage")),
             "grid_power": run.get("grid_power"),
+            "grid_current": run.get("grid_current"),
             "full_seconds": logic.time_to_full(
-                run.get("soc"), run.get("battery"), self.battery_capacity_wh()
+                run.get("soc"), run.get("battery"), self.battery_capacity_wh(run.get("battery_capacity_ah"))
             ),
             "manual_off": await self.held_off(),
             "power": power,

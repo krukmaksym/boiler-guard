@@ -246,13 +246,16 @@ def power_line(watts):
     return f"⚡️ Потужність: {watts:.0f} Вт (вода нагріта)"
 
 
-def grid_power_line(watts, voltage):
+def grid_power_line(watts, voltage, amps=None):
     """'🔌 Споживання з мережі: 2400 Вт (≈10 А)', the inverter's whole draw: the house and
     the battery's charging. With no solar panels it never feeds the grid, so the sign
-    is ignored: whichever way Deye signs it, the value is drawn from the grid."""
+    is ignored: whichever way Deye signs it, the value is drawn from the grid. amps:
+    Deye's measured grid current; without it, the power over the grid voltage."""
     watts = abs(watts)
     line = f"🔌 Споживання з мережі: {watts:.0f} Вт"
-    if voltage:
+    if amps is not None:
+        line += f" (≈{abs(amps):.0f} А)"
+    elif voltage:
         line += f" (≈{watts / voltage:.0f} А)"
     return line
 
@@ -306,6 +309,7 @@ def status_message(
     durations=None,
     grid_power=None,
     full_seconds=None,
+    grid_current=None,
 ):
     """wait_seconds: how long the voltage must still stay in range before the boiler
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
@@ -317,7 +321,8 @@ def status_message(
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
     "heated": seconds the boiler has heated since it was switched on}. grid_power: W the
     inverter draws from the grid (the house and the battery's charging), either sign;
-    with the load and battery power it also gives the inverter's own use.
+    with the load and battery power it also gives the inverter's own use. grid_current:
+    Deye's measured grid current (A), shown with it.
     full_seconds: time until the battery is full at its charging power."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
@@ -372,7 +377,7 @@ def status_message(
     if soc is not None or battery is not None:
         lines.append(battery_line(soc, battery, durations.get("battery"), full_seconds))
     if grid_power is not None and condition not in (None, "lost"):
-        lines.append(grid_power_line(grid_power, voltage))
+        lines.append(grid_power_line(grid_power, voltage, grid_current))
         own = logic.inverter_own_watts(grid_power, load, battery)
         if own is not None:
             lines.append(f"⚙️ Власне споживання інвертора ≈ {own:.0f} Вт")

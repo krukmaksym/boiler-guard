@@ -470,6 +470,14 @@ class TimeToFullTest(unittest.TestCase):
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
 
 
+class BatteryCapacityTest(unittest.TestCase):
+    def test_deye_ah_at_the_nominal_voltage_else_the_fallback(self):
+        self.assertAlmostEqual(logic.battery_capacity_wh(100.0, 9999), 5120.0)
+        self.assertEqual(logic.battery_capacity_wh(None, 9999), 9999)
+        self.assertEqual(logic.battery_capacity_wh(0.0, 9999), 9999)
+        self.assertIsNone(logic.battery_capacity_wh(None))
+
+
 class InverterOwnWattsTest(unittest.TestCase):
     def test_what_comes_in_minus_what_goes_out(self):
         self.assertEqual(logic.inverter_own_watts(4150.0, 2130.0, -1900.0), 120.0)  # charging
@@ -494,6 +502,8 @@ class DeviceReadingsTest(unittest.TestCase):
             {"key": "GridRelayStatus", "value": "Pull-in", "unit": ""},
             {"key": "BatteryVoltage", "value": "56.39", "unit": "V"},
             {"key": "TotalGridPower", "value": "1840", "unit": "W"},
+            {"key": "GridCurrentL1L2", "value": "8.12", "unit": "A"},
+            {"key": "BatteryRatedCapacity", "value": "100", "unit": "Ah"},
         ]
         responses = [
             with_load,
@@ -515,7 +525,16 @@ class DeviceReadingsTest(unittest.TestCase):
             self.assertEqual(reading.grid_power, logic.grid_power(data, SN, NOW))
             self.assertEqual(reading.problem, logic.reading_problem(data, SN, NOW))
         expected = logic.Reading(
-            223.2, 87.0, 640.0, -1200.0, "Pull-in", None, battery_voltage=56.39, grid_power=1840.0
+            223.2,
+            87.0,
+            640.0,
+            -1200.0,
+            "Pull-in",
+            None,
+            battery_voltage=56.39,
+            grid_power=1840.0,
+            grid_current=8.12,
+            battery_capacity_ah=100.0,
         )
         self.assertEqual(logic.device_readings(with_load, SN, NOW), expected)
 

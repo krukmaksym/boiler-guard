@@ -202,7 +202,8 @@ Send `/status` in the chat and the bot replies within a minute (within seconds i
 [webhook mode](#instant-replies-telegram-webhook-optional)) with
 grid voltage, the boiler's real on/off state, its live power draw, battery charge,
 the power drawn from the grid (`GRID_POWER_KEY`, default `TotalGridPower`: the house plus
-the battery's charging, with its current at the grid voltage; shown while grid is present)
+the battery's charging, with the grid current `GRID_CURRENT_KEY`, default `GridCurrentL1L2`,
+or else the power over the grid voltage; shown while grid is present)
 and, from it, the inverter's own use (grid + battery − backup load, with Deye's battery
 sign: its electronics and conversion losses; hidden when the readings don't add up),
 the load on the inverter's backup output (`BACKUP_LOAD_KEY`, default `UPSLoadPower`) with
@@ -210,8 +211,9 @@ the battery current it would need on battery alone (load / `BatteryVoltage`, plu
 inverter losses; compare it with the inverter's "Max A Discharge" setting),
 whether the battery is charging or discharging and at what power (`BATTERY_POWER_KEY`,
 default `BatteryPower`, negative while charging), while charging roughly how long until 100%
-at the current power (needs `BATTERY_CAPACITY_WH`, the usable capacity; without it the line
-shows how long it has been charging) and whether protection is active. When grid is present but its voltage is out of
+at the current power (the capacity is Deye's `BATTERY_CAPACITY_KEY`, default
+`BatteryRatedCapacity`, in Ah at 51.2 V, or else `BATTERY_CAPACITY_WH`; without either the
+line shows how long it has been charging) and whether protection is active. When grid is present but its voltage is out of
 range, or the inverter has disconnected itself from the grid, it says so, and
 during the voltage cooldown it says roughly when the boiler will switch back on.
 It also says for how long things have been as they are: the grid present or absent,
