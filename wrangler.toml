@@ -43,6 +43,9 @@ GRID_CURRENT_KEY = "GridCurrentL1L2"  # A on the grid input, shown with the grid
 # Without the capacity the charging line shows how long it has been charging instead.
 BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"  # Ah
 BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
+# The inverter's "Shutdown" charge (whole %): /status's time while discharging off grid
+# is until this (on grid Deye stops at its higher "Low Batt").
+BATTERY_EMPTY_PERCENT = "10"
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.
@@ -125,6 +128,9 @@ GRID_CURRENT_KEY = "GridCurrentL1L2"  # A on the grid input, shown with the grid
 # Without the capacity the charging line shows how long it has been charging instead.
 BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"  # Ah
 BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
+# The inverter's "Shutdown" charge (whole %): /status's time while discharging off grid
+# is until this (on grid Deye stops at its higher "Low Batt").
+BATTERY_EMPTY_PERCENT = "10"
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.

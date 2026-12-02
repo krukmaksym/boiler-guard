@@ -498,6 +498,28 @@ class VoltageCooldownTest(EntryTestCase):
         del run["battery_capacity_ah"]  # Deye doesn't report it: no estimate
         self.assertIsNone((await worker.status_snapshot(run))["full_seconds"])
 
+    async def test_status_time_to_the_shutdown_charge(self):
+        worker = self.worker()
+        run = {"voltage": 0.0, "soc": 70.0, "battery": 1000.0, "battery_capacity_ah": 100.0}
+        run["battery_current"] = 20.0
+        snapshot = await worker.status_snapshot(run)
+        self.assertEqual(snapshot["empty_percent"], 10)  # the default
+        self.assertAlmostEqual(snapshot["empty_seconds"], 3 * 3600)  # 60 Ah at 20 A
+        worker.env.BATTERY_EMPTY_PERCENT = "40"
+        self.assertAlmostEqual((await worker.status_snapshot(run))["empty_seconds"], 1.5 * 3600)
+        for bad in ("12.5", "100", "-1", "x"):
+            worker.env.BATTERY_EMPTY_PERCENT = bad
+            self.assertEqual((await worker.status_snapshot(run))["empty_percent"], 10)
+
+    async def test_no_time_to_the_shutdown_charge_on_grid(self):
+        worker = self.worker()
+        run = {"voltage": 230.0, "soc": 70.0, "battery": 1000.0, "battery_capacity_ah": 100.0}
+        self.assertIsNone((await worker.status_snapshot(run))["empty_seconds"])  # Deye stops at "Low Batt"
+        run["relay"] = "Break"  # grid present, but the inverter has disconnected from it
+        self.assertAlmostEqual(
+            (await worker.status_snapshot(run))["empty_seconds"], 60 / (1000 / 51.2) * 3600
+        )
+
     async def test_refused_on_in_the_dead_band_names_the_threshold(self):
         worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF})
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(209.0, relay="Pull-in"))
