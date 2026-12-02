@@ -161,6 +161,9 @@ class Reading(NamedTuple):
     problem: tuple | None = None
     battery_voltage: float | None = None  # V
     grid_power: float | None = None  # W drawn from the grid
+    grid_current: float | None = None  # A on the grid input, as Deye measures it
+    battery_capacity_ah: float | None = None  # the battery's rated capacity
+    battery_current: float | None = None  # A, negative while charging
 
 
 def device_readings(
@@ -174,6 +177,9 @@ def device_readings(
     relay_key="GridRelayStatus",
     battery_voltage_key="BatteryVoltage",
     grid_power_key="TotalGridPower",
+    grid_current_key="GridCurrentL1L2",
+    battery_capacity_key="BatteryRatedCapacity",
+    battery_current_key="BatteryCurrent",
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
@@ -190,6 +196,9 @@ def device_readings(
         problem=problem,
         battery_voltage=_reading(device, battery_voltage_key),
         grid_power=_reading(device, grid_power_key),
+        grid_current=_reading(device, grid_current_key),
+        battery_capacity_ah=_reading(device, battery_capacity_key),
+        battery_current=_reading(device, battery_current_key),
     )
 
 
@@ -479,14 +488,17 @@ def battery_direction(soc, watts):
     return state if state in ("charging", "discharging") else None
 
 
-def time_to_full(soc, watts, capacity_wh):
-    """Seconds until the battery reaches 100% at this charging power, or None when it
-    isn't charging or the charge or capacity is unknown. A rough figure: the power
-    tapers off near full, so the last percent or two take longer."""
-    if battery_state(soc, watts) != "charging" or soc is None or not capacity_wh or capacity_wh <= 0:
+def time_to_full(soc, watts, capacity_ah, amps=None, volts=None):
+    """Seconds until the battery reaches 100% at this charging rate, or None when it
+    isn't charging or the charge or capacity is unknown: the missing Ah over the
+    charging current, so no voltage is needed. Without the current (amps), the power
+    over the battery voltage (volts, else the nominal pack voltage). A rough figure:
+    the current tapers off near full, so the last percent or two take longer."""
+    if battery_state(soc, watts) != "charging" or soc is None or not capacity_ah or capacity_ah <= 0:
         return None
-    missing_wh = max(BATTERY_FULL_PERCENT - soc, 0.0) / 100 * capacity_wh
-    return missing_wh / -watts * 3600
+    current = abs(amps) if amps else -watts / (volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS)
+    missing_ah = max(BATTERY_FULL_PERCENT - soc, 0.0) / 100 * capacity_ah
+    return missing_ah / current * 3600
 
 
 def inverter_own_watts(grid_watts, load_watts, battery_watts):

@@ -456,16 +456,20 @@ class DeyeTokenTest(unittest.TestCase):
 
 
 class TimeToFullTest(unittest.TestCase):
-    def test_missing_energy_over_the_charging_power(self):
-        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 10000), 2 * 3600)  # 2000 Wh at 1 kW
-        self.assertAlmostEqual(logic.time_to_full(99.0, -50.0, 10000), 2 * 3600)
+    def test_missing_ah_over_the_charging_current(self):
+        self.assertAlmostEqual(logic.time_to_full(93.0, -1036.0, 100.0, -19.09), 7 / 19.09 * 3600)  # ~22 min
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, 20.0), 3600)  # either sign
+
+    def test_without_the_current_the_power_over_the_voltage(self):
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 100.0, None, 50.0), 3600)
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1024.0, 100.0), 3600)  # nominal 51.2 V
 
     def test_none_unless_charging_with_a_known_capacity(self):
-        self.assertIsNone(logic.time_to_full(80.0, 500.0, 10000))  # discharging
-        self.assertIsNone(logic.time_to_full(80.0, -5.0, 10000))  # idle
-        self.assertIsNone(logic.time_to_full(100.0, -40.0, 10000))  # full: a trickle
-        self.assertIsNone(logic.time_to_full(None, -1000.0, 10000))
-        self.assertIsNone(logic.time_to_full(80.0, None, 10000))
+        self.assertIsNone(logic.time_to_full(80.0, 500.0, 100.0, 10.0))  # discharging
+        self.assertIsNone(logic.time_to_full(80.0, -5.0, 100.0))  # idle
+        self.assertIsNone(logic.time_to_full(100.0, -40.0, 100.0))  # full: a trickle
+        self.assertIsNone(logic.time_to_full(None, -1000.0, 100.0))
+        self.assertIsNone(logic.time_to_full(80.0, None, 100.0))
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, None))
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
 
@@ -494,6 +498,9 @@ class DeviceReadingsTest(unittest.TestCase):
             {"key": "GridRelayStatus", "value": "Pull-in", "unit": ""},
             {"key": "BatteryVoltage", "value": "56.39", "unit": "V"},
             {"key": "TotalGridPower", "value": "1840", "unit": "W"},
+            {"key": "GridCurrentL1L2", "value": "8.12", "unit": "A"},
+            {"key": "BatteryRatedCapacity", "value": "100", "unit": "Ah"},
+            {"key": "BatteryCurrent", "value": "-21.3", "unit": "A"},
         ]
         responses = [
             with_load,
@@ -515,7 +522,17 @@ class DeviceReadingsTest(unittest.TestCase):
             self.assertEqual(reading.grid_power, logic.grid_power(data, SN, NOW))
             self.assertEqual(reading.problem, logic.reading_problem(data, SN, NOW))
         expected = logic.Reading(
-            223.2, 87.0, 640.0, -1200.0, "Pull-in", None, battery_voltage=56.39, grid_power=1840.0
+            223.2,
+            87.0,
+            640.0,
+            -1200.0,
+            "Pull-in",
+            None,
+            battery_voltage=56.39,
+            grid_power=1840.0,
+            grid_current=8.12,
+            battery_capacity_ah=100.0,
+            battery_current=-21.3,
         )
         self.assertEqual(logic.device_readings(with_load, SN, NOW), expected)
 

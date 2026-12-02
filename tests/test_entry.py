@@ -487,14 +487,15 @@ class VoltageCooldownTest(EntryTestCase):
         snapshot = await worker.status_snapshot(run)
         self.assertAlmostEqual(snapshot["load_amps"], 1930 / 53 / 0.95)
 
-    async def test_status_shows_grid_power_and_time_to_full(self):
+    async def test_status_takes_everything_from_deye(self):
         worker = self.worker()
-        worker.env.BATTERY_CAPACITY_WH = "10240"
-        run = {"voltage": 230.0, "soc": 75.0, "battery": -1280.0, "grid_power": 2100.0}
+        run = {"voltage": 215.2, "soc": 93.0, "battery": -1036.0, "grid_power": 1173.0}
+        run.update(grid_current=5.54, battery_capacity_ah=100.0, battery_current=-19.09)
         snapshot = await worker.status_snapshot(run)
-        self.assertEqual(snapshot["grid_power"], 2100.0)
-        self.assertAlmostEqual(snapshot["full_seconds"], 2 * 3600)  # 2560 Wh at 1280 W
-        worker.env.BATTERY_CAPACITY_WH = "lots"
+        self.assertEqual(snapshot["grid_power"], 1173.0)
+        self.assertEqual(snapshot["grid_current"], 5.54)
+        self.assertAlmostEqual(snapshot["full_seconds"], 7 / 19.09 * 3600)  # 7 Ah at 19.09 A: ~22 min
+        del run["battery_capacity_ah"]  # Deye doesn't report it: no estimate
         self.assertIsNone((await worker.status_snapshot(run))["full_seconds"])
 
     async def test_refused_on_in_the_dead_band_names_the_threshold(self):
