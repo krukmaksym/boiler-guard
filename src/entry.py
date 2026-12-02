@@ -123,6 +123,7 @@ READ_BACK_KEYS = frozenset({DESIRED_KEY, MODE_KEY})
 # their current state (logic.track). Display only, so it's not mirrored to KV.
 TIMELINE_KEY = "state:timeline"
 BOILER_WATTS = "1670"  # heating power at 230 V, when Shelly isn't reporting it right now
+BATTERY_EMPTY_PERCENT = "10"  # the inverter's "Shutdown" charge, when BATTERY_EMPTY_PERCENT is unset
 
 
 class PlugState(DurableObject):
@@ -455,6 +456,16 @@ class Default(WorkerEntrypoint):
         so. data: the Shelly status read before switching, for its energy counter."""
         energy = logic.plug_energy(data, channel) if state == logic.ON else None
         await self.track(boiler={"state": state, "certain": switched, "wh": energy})
+
+    def battery_empty_percent(self):
+        """BATTERY_EMPTY_PERCENT: the charge at which the inverter stops running the house
+        from the battery (Deye's "Shutdown"), for /status's time to it; the default when
+        unset or not 0-99."""
+        try:
+            value = float(self.var("BATTERY_EMPTY_PERCENT", BATTERY_EMPTY_PERCENT))
+        except ValueError:
+            return float(BATTERY_EMPTY_PERCENT)
+        return value if 0 <= value < 100 else float(BATTERY_EMPTY_PERCENT)
 
     def boiler_watts(self, voltage=None):
         """The boiler's heating power at this grid voltage: BOILER_WATTS is its power at
@@ -837,6 +848,15 @@ class Default(WorkerEntrypoint):
                 run.get("battery_current"),
                 run.get("battery_voltage"),
             ),
+            "empty_seconds": logic.time_to_empty(
+                run.get("soc"),
+                run.get("battery"),
+                run.get("battery_capacity_ah"),
+                self.battery_empty_percent(),
+                run.get("battery_current"),
+                run.get("battery_voltage"),
+            ),
+            "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),
             "power": power,
             "wait_seconds": await self.cooldown_remaining(),

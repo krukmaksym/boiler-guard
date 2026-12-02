@@ -488,6 +488,12 @@ def battery_direction(soc, watts):
     return state if state in ("charging", "discharging") else None
 
 
+def _battery_current(watts, amps, volts):
+    """The battery current (A, unsigned): Deye's measured one, else the power over the
+    battery voltage (volts, else the nominal pack voltage)."""
+    return abs(amps) if amps else abs(watts) / (volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS)
+
+
 def time_to_full(soc, watts, capacity_ah, amps=None, volts=None):
     """Seconds until the battery reaches 100% at this charging rate, or None when it
     isn't charging or the charge or capacity is unknown: the missing Ah over the
@@ -496,9 +502,21 @@ def time_to_full(soc, watts, capacity_ah, amps=None, volts=None):
     the current tapers off near full, so the last percent or two take longer."""
     if battery_state(soc, watts) != "charging" or soc is None or not capacity_ah or capacity_ah <= 0:
         return None
-    current = abs(amps) if amps else -watts / (volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS)
     missing_ah = max(BATTERY_FULL_PERCENT - soc, 0.0) / 100 * capacity_ah
-    return missing_ah / current * 3600
+    return missing_ah / _battery_current(watts, amps, volts) * 3600
+
+
+def time_to_empty(soc, watts, capacity_ah, empty_percent, amps=None, volts=None):
+    """Seconds until the battery falls to empty_percent (the inverter's shutdown charge)
+    at this discharging rate, or None when it isn't discharging, the charge or capacity
+    is unknown, or it is already at that charge. Like time_to_full: the Ah left above
+    empty_percent over the discharging current. A rough figure: the load changes."""
+    if battery_state(soc, watts) != "discharging" or soc is None or not capacity_ah or capacity_ah <= 0:
+        return None
+    if soc <= empty_percent:
+        return None
+    left_ah = (soc - empty_percent) / 100 * capacity_ah
+    return left_ah / _battery_current(watts, amps, volts) * 3600
 
 
 def inverter_own_watts(grid_watts, load_watts, battery_watts):

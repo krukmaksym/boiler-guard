@@ -474,6 +474,21 @@ class TimeToFullTest(unittest.TestCase):
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
 
 
+class TimeToEmptyTest(unittest.TestCase):
+    def test_ah_left_over_the_discharging_current(self):
+        self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, 20.0), 3 * 3600)
+        self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, -20.0), 3 * 3600)  # either sign
+        self.assertAlmostEqual(logic.time_to_empty(60.0, 1024.0, 100.0, 0.0), 3 * 3600)  # nominal 51.2 V
+
+    def test_none_unless_discharging_above_the_cut_off(self):
+        self.assertIsNone(logic.time_to_empty(70.0, -1000.0, 100.0, 10.0, -20.0))  # charging
+        self.assertIsNone(logic.time_to_empty(70.0, 5.0, 100.0, 10.0))  # idle
+        self.assertIsNone(logic.time_to_empty(10.0, 500.0, 100.0, 10.0))  # at the cut-off
+        self.assertIsNone(logic.time_to_empty(None, 500.0, 100.0, 10.0))
+        self.assertIsNone(logic.time_to_empty(70.0, None, 100.0, 10.0))
+        self.assertIsNone(logic.time_to_empty(70.0, 500.0, None, 10.0))
+
+
 class InverterOwnWattsTest(unittest.TestCase):
     def test_what_comes_in_minus_what_goes_out(self):
         self.assertEqual(logic.inverter_own_watts(4150.0, 2130.0, -1900.0), 120.0)  # charging

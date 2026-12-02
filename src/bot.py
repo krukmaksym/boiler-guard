@@ -269,11 +269,12 @@ def for_text(duration):
     return f" {logic.duration_text(seconds)}" if exact else f" понад {logic.duration_text(seconds)}"
 
 
-def battery_line(soc, watts, duration=None, full_seconds=None):
+def battery_line(soc, watts, duration=None, full_seconds=None, empty_seconds=None, empty_percent=None):
     """'🔋 Батарея 80%, заряджається: 1200 Вт, до 100% ≈ 1 год 40 хв'; either part may be
     unknown (None). A full battery isn't "charging": the inverter only tops it up (Deye's
     app shows "Static"). duration: (seconds, exact) of charging or discharging, if known;
-    while charging it's shown only when the time to 100% (full_seconds) isn't."""
+    it's shown only when the time to 100% (full_seconds) or to empty_percent
+    (empty_seconds) isn't."""
     parts = [f"🔋 Батарея {soc:.0f}%" if soc is not None else "🔋 Батарея"]
     state = logic.battery_state(soc, watts)
     since = for_text(duration)
@@ -283,6 +284,9 @@ def battery_line(soc, watts, duration=None, full_seconds=None):
         parts.append(f"заряджається: {-watts:.0f} Вт, до 100% ≈ {logic.duration_text(full_seconds)}")
     elif state == "charging":
         parts.append(f"заряджається{since}: {-watts:.0f} Вт")
+    elif state == "discharging" and empty_seconds is not None and empty_percent is not None:
+        left = logic.duration_text(empty_seconds)
+        parts.append(f"розряджається: {watts:.0f} Вт, до {empty_percent:.0f}% ≈ {left}")
     elif state == "discharging":
         parts.append(f"розряджається{since}: {watts:.0f} Вт")
     elif state == "idle":
@@ -310,6 +314,8 @@ def status_message(
     grid_power=None,
     full_seconds=None,
     grid_current=None,
+    empty_seconds=None,
+    empty_percent=None,
 ):
     """wait_seconds: how long the voltage must still stay in range before the boiler
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
@@ -323,7 +329,9 @@ def status_message(
     inverter draws from the grid (the house and the battery's charging), either sign;
     with the load and battery power it also gives the inverter's own use. grid_current:
     Deye's measured grid current (A), shown with it.
-    full_seconds: time until the battery is full at its charging power."""
+    full_seconds: time until the battery is full at its charging power; empty_seconds:
+    until it falls to empty_percent (the inverter's shutdown charge) at its discharging
+    power."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
@@ -375,7 +383,9 @@ def status_message(
         if until:
             lines.append(f"⏳ Бойлер увімкнеться сам, {until}")
     if soc is not None or battery is not None:
-        lines.append(battery_line(soc, battery, durations.get("battery"), full_seconds))
+        lines.append(
+            battery_line(soc, battery, durations.get("battery"), full_seconds, empty_seconds, empty_percent)
+        )
     if grid_power is not None and condition not in (None, "lost"):
         lines.append(grid_power_line(grid_power, voltage, grid_current))
         own = logic.inverter_own_watts(grid_power, load, battery)

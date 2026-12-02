@@ -253,6 +253,18 @@ class StatusMessageTest(unittest.TestCase):
         self.assertIn("🔋 Батарея 80%, заряджається: 1000 Вт, до 100% ≈ 2 год\n", text(full_seconds=7200))
         self.assertIn("🔋 Батарея 80%, заряджається 45 хв: 1000 Вт\n", text())  # capacity unknown
 
+    def test_time_to_empty_replaces_the_discharging_time(self):
+        def text(**kwargs):
+            return bot.status_message(
+                0.0, "off", 70.0, battery=900.0, durations={"battery": (2700, True)}, **kwargs
+            )
+
+        self.assertIn(
+            "🔋 Батарея 70%, розряджається: 900 Вт, до 10% ≈ 3 год 20 хв\n",
+            text(empty_seconds=12000, empty_percent=10.0),
+        )
+        self.assertIn("🔋 Батарея 70%, розряджається 45 хв: 900 Вт\n", text())  # capacity unknown
+
     def test_grid_power_line(self):
         text = bot.status_message(230.0, "on", 80.0, grid_power=2415.0, load=640.0)
         self.assertIn("🔌 Споживання з мережі: 2415 Вт (≈10 А)\n🏠 Навантаження", text)
