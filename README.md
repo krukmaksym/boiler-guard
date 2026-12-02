@@ -22,7 +22,7 @@ Every minute:
    - Only the grid key is used: `LoadVoltage*`/`ACVoltage*` are the inverter's own
      output and stay at ~230 V on battery.
 2. Compute the desired plug state with hysteresis on both sides:
-   - `ON_VOLTAGE` (210 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
+   - `ON_VOLTAGE` (215 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
      `OFF_VOLTAGE` must be larger than the drop the boiler's own ~1.7 kW causes on a
      weak grid (11–13 V here); smaller, and the boiler pulls the voltage under
      `OFF_VOLTAGE` right after switching on and cycles.
