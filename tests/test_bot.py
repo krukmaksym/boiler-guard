@@ -279,19 +279,6 @@ class StatusMessageTest(unittest.TestCase):
         computed = bot.status_message(215.2, "on", 93.0, grid_power=1173.0)
         self.assertIn("🔌 Споживання з мережі: 1173 Вт (≈5 А)", computed)
 
-    def test_inverter_own_use_line(self):
-        def text(voltage=230.0, **kwargs):
-            return bot.status_message(voltage, "on", 62.0, **kwargs)
-
-        full = text(grid_power=4150.0, load=2130.0, battery=-1900.0)
-        self.assertIn(
-            "🔌 Споживання з мережі: 4150 Вт (≈18 А)\n⚙️ Власне споживання інвертора ≈ 120 Вт\n", full
-        )
-        self.assertNotIn("⚙️", text(grid_power=4150.0, battery=-1900.0))  # load unknown
-        self.assertNotIn("⚙️", text(grid_power=4150.0, load=2130.0))  # battery unknown
-        self.assertNotIn("⚙️", text(grid_power=3900.0, load=2130.0, battery=-1900.0))  # out of step
-        self.assertNotIn("⚙️", text(voltage=0.0, grid_power=0.0, load=2130.0, battery=2300.0))  # an outage
-
     def test_load_line_with_battery_current(self):
         text = bot.status_message(230.0, "on", 80.0, load=1930.0, load_amps=38.3)
         self.assertIn("🏠 Навантаження на резервний вихід інвертора: 1930 Вт (≈38 А)\n", text)

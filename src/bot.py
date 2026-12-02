@@ -326,8 +326,7 @@ def status_message(
     the voltage (grid present, inverter on grid) is outside that window. durations: how
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
     "heated": seconds the boiler has heated since it was switched on}. grid_power: W the
-    inverter draws from the grid (the house and the battery's charging), either sign;
-    with the load and battery power it also gives the inverter's own use. grid_current:
+    inverter draws from the grid (the house and the battery's charging), either sign. grid_current:
     Deye's measured grid current (A), shown with it.
     full_seconds: time until the battery is full at its charging power; empty_seconds:
     until it falls to empty_percent (the inverter's shutdown charge) at its discharging
@@ -388,9 +387,6 @@ def status_message(
         )
     if grid_power is not None and condition not in (None, "lost"):
         lines.append(grid_power_line(grid_power, voltage, grid_current))
-        own = logic.inverter_own_watts(grid_power, load, battery)
-        if own is not None:
-            lines.append(f"⚙️ Власне споживання інвертора ≈ {own:.0f} Вт")
     if load is not None:
         line = f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт"
         if load_amps is not None:

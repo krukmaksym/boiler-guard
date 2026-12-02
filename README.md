@@ -203,9 +203,7 @@ Send `/status` in the chat and the bot replies within a minute (within seconds i
 grid voltage, the boiler's real on/off state, its live power draw, battery charge,
 the power drawn from the grid (`GRID_POWER_KEY`, default `TotalGridPower`: the house plus
 the battery's charging, with the grid current `GRID_CURRENT_KEY`, default `GridCurrentL1L2`,
-or else the power over the grid voltage; shown while grid is present)
-and, from it, the inverter's own use (grid + battery − backup load, with Deye's battery
-sign: its electronics and conversion losses; hidden when the readings don't add up),
+or else the power over the grid voltage; shown while grid is present),
 the load on the inverter's backup output (`BACKUP_LOAD_KEY`, default `UPSLoadPower`) with
 the battery current it would need on battery alone (load / `BatteryVoltage`, plus ~5%
 inverter losses; compare it with the inverter's "Max A Discharge" setting),

@@ -519,20 +519,6 @@ def time_to_empty(soc, watts, capacity_ah, empty_percent, amps=None, volts=None)
     return left_ah / _battery_current(watts, amps, volts) * 3600
 
 
-def inverter_own_watts(grid_watts, load_watts, battery_watts):
-    """What the inverter itself uses (its electronics and conversion losses) while on
-    grid: what comes in (the grid, plus the battery while discharging) minus what goes
-    out (the backup output, plus the battery while charging). Deye's battery sign is
-    negative while charging, so that's grid + battery - load. The grid's sign is
-    ignored: with no solar panels the inverter only draws from it. None when a value
-    is unknown or the result is negative: the readings aren't taken at the same instant,
-    and a jump in the load can briefly outrun the others."""
-    if grid_watts is None or load_watts is None or battery_watts is None:
-        return None
-    own = abs(grid_watts) + battery_watts - load_watts
-    return own if own >= 0 else None
-
-
 def grid_presence(voltage):
     """ "present" (any voltage from GRID_LOST_BELOW up), "absent", or None (no reading)."""
     condition = grid_condition(voltage)
