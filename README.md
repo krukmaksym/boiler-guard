@@ -211,9 +211,9 @@ the battery current it would need on battery alone (load / `BatteryVoltage`, plu
 inverter losses; compare it with the inverter's "Max A Discharge" setting),
 whether the battery is charging or discharging and at what power (`BATTERY_POWER_KEY`,
 default `BatteryPower`, negative while charging), while charging roughly how long until 100%
-at the current power (the capacity is Deye's `BATTERY_CAPACITY_KEY`, default
-`BatteryRatedCapacity`, in Ah at 51.2 V, or else `BATTERY_CAPACITY_WH`; without either the
-line shows how long it has been charging) and whether protection is active. When grid is present but its voltage is out of
+at the current rate (the missing Ah of Deye's `BATTERY_CAPACITY_KEY`, default
+`BatteryRatedCapacity`, over the charging current `BATTERY_CURRENT_KEY`, default
+`BatteryCurrent`; without the capacity the line shows how long it has been charging) and whether protection is active. When grid is present but its voltage is out of
 range, or the inverter has disconnected itself from the grid, it says so, and
 during the voltage cooldown it says roughly when the boiler will switch back on.
 It also says for how long things have been as they are: the grid present or absent,

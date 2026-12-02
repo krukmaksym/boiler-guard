@@ -39,11 +39,10 @@ BATTERY_POWER_KEY = "BatteryPower"  # Deye's sign: negative while charging
 BATTERY_VOLTAGE_KEY = "BatteryVoltage"
 GRID_POWER_KEY = "TotalGridPower"  # W from the grid (house + battery charging); sign ignored
 GRID_CURRENT_KEY = "GridCurrentL1L2"  # A on the grid input, shown with the grid power
-# For /status's time to 100% while charging: the battery's rated Ah from Deye at 51.2 V.
-BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"
-# Fallback (Wh) while Deye doesn't report the capacity: 100 Ah x 51.2 V. Unset as well:
-# no estimate, the charging line shows how long it has been charging instead.
-BATTERY_CAPACITY_WH = "5120"
+# For /status's time to 100% while charging: the missing Ah over the charging current.
+# Without the capacity the charging line shows how long it has been charging instead.
+BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"  # Ah
+BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.
@@ -119,11 +118,10 @@ BATTERY_POWER_KEY = "BatteryPower"  # Deye's sign: negative while charging
 BATTERY_VOLTAGE_KEY = "BatteryVoltage"
 GRID_POWER_KEY = "TotalGridPower"  # W from the grid (house + battery charging); sign ignored
 GRID_CURRENT_KEY = "GridCurrentL1L2"  # A on the grid input, shown with the grid power
-# For /status's time to 100% while charging: the battery's rated Ah from Deye at 51.2 V.
-BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"
-# Fallback (Wh) while Deye doesn't report the capacity: 100 Ah x 51.2 V. Unset as well:
-# no estimate, the charging line shows how long it has been charging instead.
-BATTERY_CAPACITY_WH = "5120"
+# For /status's time to 100% while charging: the missing Ah over the charging current.
+# Without the capacity the charging line shows how long it has been charging instead.
+BATTERY_CAPACITY_KEY = "BatteryRatedCapacity"  # Ah
+BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.

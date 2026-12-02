@@ -65,6 +65,7 @@ class Handler(BaseHTTPRequestHandler):
                         {"key": "TotalGridPower", "value": "1840", "unit": "W"},
                         {"key": "GridCurrentL1L2", "value": "8.12", "unit": "A"},
                         {"key": "BatteryRatedCapacity", "value": "100", "unit": "Ah"},
+                        {"key": "BatteryCurrent", "value": "-19.09", "unit": "A"},
                         {"key": "GridRelayStatus", "value": state["relay"], "unit": ""},
                     ],
                 }
