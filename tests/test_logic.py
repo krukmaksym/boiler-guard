@@ -455,6 +455,21 @@ class DeyeTokenTest(unittest.TestCase):
         self.assertFalse(logic.is_deye_auth_error(200, deye()))
 
 
+class TimeToFullTest(unittest.TestCase):
+    def test_missing_energy_over_the_charging_power(self):
+        self.assertAlmostEqual(logic.time_to_full(80.0, -1000.0, 10000), 2 * 3600)  # 2000 Wh at 1 kW
+        self.assertAlmostEqual(logic.time_to_full(99.0, -50.0, 10000), 2 * 3600)
+
+    def test_none_unless_charging_with_a_known_capacity(self):
+        self.assertIsNone(logic.time_to_full(80.0, 500.0, 10000))  # discharging
+        self.assertIsNone(logic.time_to_full(80.0, -5.0, 10000))  # idle
+        self.assertIsNone(logic.time_to_full(100.0, -40.0, 10000))  # full: a trickle
+        self.assertIsNone(logic.time_to_full(None, -1000.0, 10000))
+        self.assertIsNone(logic.time_to_full(80.0, None, 10000))
+        self.assertIsNone(logic.time_to_full(80.0, -1000.0, None))
+        self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
+
+
 class DeviceReadingsTest(unittest.TestCase):
     def test_matches_the_single_value_functions(self):
         with_load = deye()
@@ -464,6 +479,7 @@ class DeviceReadingsTest(unittest.TestCase):
             {"key": "BatteryPower", "value": "-1200", "unit": "W"},
             {"key": "GridRelayStatus", "value": "Pull-in", "unit": ""},
             {"key": "BatteryVoltage", "value": "56.39", "unit": "V"},
+            {"key": "TotalGridPower", "value": "1840", "unit": "W"},
         ]
         responses = [
             with_load,
@@ -482,8 +498,11 @@ class DeviceReadingsTest(unittest.TestCase):
             self.assertEqual(reading.load, logic.backup_load(data, SN, NOW))
             self.assertEqual(reading.battery, logic.battery_power(data, SN, NOW))
             self.assertEqual(reading.relay, logic.grid_relay(data, SN, NOW))
+            self.assertEqual(reading.grid_power, logic.grid_power(data, SN, NOW))
             self.assertEqual(reading.problem, logic.reading_problem(data, SN, NOW))
-        expected = logic.Reading(223.2, 87.0, 640.0, -1200.0, "Pull-in", None, battery_voltage=56.39)
+        expected = logic.Reading(
+            223.2, 87.0, 640.0, -1200.0, "Pull-in", None, battery_voltage=56.39, grid_power=1840.0
+        )
         self.assertEqual(logic.device_readings(with_load, SN, NOW), expected)
 
 
