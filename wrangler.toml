@@ -49,11 +49,13 @@ GRID_RELAY_KEY = "GridRelayStatus"  # "Pull-in" on grid, "Break" off grid (boile
 # The four voltage thresholds are required: the code has no fallback for them.
 # The gap between ON_VOLTAGE and OFF_VOLTAGE must exceed the drop the boiler's own
 # load causes on this weak grid (11-13 V measured on 2026-11-05/06), or switching on
-# pulls the voltage under OFF_VOLTAGE within minutes and the boiler cycles: 15 V here.
-# OFF_VOLTAGE 195 stays 15 V above the inverter's own cut-off ("Grid V Low (Normal)",
-# 180 V) and 10 V above the house voltage relay (~185 V).
+# pulls the voltage under OFF_VOLTAGE within minutes and the boiler cycles. 10 V here,
+# the owner's choice (2026-12-02): on a grid of 210-213 V the boiler may switch off
+# again right after switching on; the cooldown keeps such retries 10+ min apart.
+# OFF_VOLTAGE 200 stays 20 V above the inverter's own cut-off ("Grid V Low (Normal)",
+# 180 V) and 15 V above the house voltage relay (~185 V).
 ON_VOLTAGE = "210"
-OFF_VOLTAGE = "195"
+OFF_VOLTAGE = "200"
 # The inverter's grid limits: above HIGH_OFF_VOLTAGE ("Grid V High (Normal)") it opens
 # its grid relay, and reconnects only at HIGH_ON_VOLTAGE ("Grid V High (Reconnect)") or
 # below; the boiler follows. OFF_VOLTAGE/ON_VOLTAGE are stricter than its low limits.
@@ -126,11 +128,13 @@ GRID_RELAY_KEY = "GridRelayStatus"  # "Pull-in" on grid, "Break" off grid (boile
 # The four voltage thresholds are required: the code has no fallback for them.
 # The gap between ON_VOLTAGE and OFF_VOLTAGE must exceed the drop the boiler's own
 # load causes on this weak grid (11-13 V measured on 2026-11-05/06), or switching on
-# pulls the voltage under OFF_VOLTAGE within minutes and the boiler cycles: 15 V here.
-# OFF_VOLTAGE 195 stays 15 V above the inverter's own cut-off ("Grid V Low (Normal)",
-# 180 V) and 10 V above the house voltage relay (~185 V).
+# pulls the voltage under OFF_VOLTAGE within minutes and the boiler cycles. 10 V here,
+# the owner's choice (2026-12-02): on a grid of 210-213 V the boiler may switch off
+# again right after switching on; the cooldown keeps such retries 10+ min apart.
+# OFF_VOLTAGE 200 stays 20 V above the inverter's own cut-off ("Grid V Low (Normal)",
+# 180 V) and 15 V above the house voltage relay (~185 V).
 ON_VOLTAGE = "210"
-OFF_VOLTAGE = "195"
+OFF_VOLTAGE = "200"
 # The inverter's grid limits: above HIGH_OFF_VOLTAGE ("Grid V High (Normal)") it opens
 # its grid relay, and reconnects only at HIGH_ON_VOLTAGE ("Grid V High (Reconnect)") or
 # below; the boiler follows. OFF_VOLTAGE/ON_VOLTAGE are stricter than its low limits.
