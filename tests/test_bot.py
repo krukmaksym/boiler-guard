@@ -244,6 +244,24 @@ class StatusMessageTest(unittest.TestCase):
         self.assertIn("🔋 Батарея 80%\n", text(80.0, None))  # power unknown
         self.assertNotIn("Батарея", text(None, None))
 
+    def test_time_to_full_replaces_the_charging_time(self):
+        def text(**kwargs):
+            return bot.status_message(
+                230.0, "on", 80.0, battery=-1000.0, durations={"battery": (2700, True)}, **kwargs
+            )
+
+        self.assertIn("🔋 Батарея 80%, заряджається: 1000 Вт, до 100% ≈ 2 год\n", text(full_seconds=7200))
+        self.assertIn("🔋 Батарея 80%, заряджається 45 хв: 1000 Вт\n", text())  # capacity unknown
+
+    def test_grid_power_line(self):
+        text = bot.status_message(230.0, "on", 80.0, grid_power=2415.0, load=640.0)
+        self.assertIn("🔌 Споживання з мережі: 2415 Вт (≈10 А)\n🏠 Навантаження", text)
+        self.assertIn(
+            "🔌 Інвертор віддає в мережу: 300 Вт", bot.status_message(230.0, "on", 80.0, grid_power=-300.0)
+        )
+        self.assertNotIn("🔌", bot.status_message(0.0, "off", 80.0, grid_power=3.0))  # an outage
+        self.assertNotIn("🔌", bot.status_message(230.0, "on", 80.0))  # unknown
+
     def test_load_line_with_battery_current(self):
         text = bot.status_message(230.0, "on", 80.0, load=1930.0, load_amps=38.3)
         self.assertIn("🏠 Навантаження на резервний вихід інвертора: 1930 Вт (≈38 А)\n", text)

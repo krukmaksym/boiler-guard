@@ -37,6 +37,10 @@ GRID_VOLTAGE_KEY = "GridVoltageL1L2"
 BACKUP_LOAD_KEY = "UPSLoadPower"
 BATTERY_POWER_KEY = "BatteryPower"  # Deye's sign: negative while charging
 BATTERY_VOLTAGE_KEY = "BatteryVoltage"
+GRID_POWER_KEY = "TotalGridPower"  # W from the grid (house + battery charging); negative = feeding it
+# The battery's usable capacity (Wh), for /status's time to 100% while charging.
+# Unset: no estimate, the charging line shows how long it has been charging instead.
+# BATTERY_CAPACITY_WH = "10240"
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.
@@ -110,6 +114,10 @@ GRID_VOLTAGE_KEY = "GridVoltageL1L2"
 BACKUP_LOAD_KEY = "UPSLoadPower"
 BATTERY_POWER_KEY = "BatteryPower"  # Deye's sign: negative while charging
 BATTERY_VOLTAGE_KEY = "BatteryVoltage"
+GRID_POWER_KEY = "TotalGridPower"  # W from the grid (house + battery charging); negative = feeding it
+# The battery's usable capacity (Wh), for /status's time to 100% while charging.
+# Unset: no estimate, the charging line shows how long it has been charging instead.
+# BATTERY_CAPACITY_WH = "10240"
 # The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
 # heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
 # live reading is used). 1656 W was measured at 229 V.

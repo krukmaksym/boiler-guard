@@ -246,6 +246,17 @@ def power_line(watts):
     return f"⚡️ Потужність: {watts:.0f} Вт (вода нагріта)"
 
 
+def grid_power_line(watts, voltage):
+    """'🔌 Споживання з мережі: 2400 Вт (≈10 А)', the inverter's whole draw: the house and
+    the battery's charging. Feeding power back reads as such."""
+    if watts < 0:
+        return f"🔌 Інвертор віддає в мережу: {-watts:.0f} Вт"
+    line = f"🔌 Споживання з мережі: {watts:.0f} Вт"
+    if voltage:
+        line += f" (≈{watts / voltage:.0f} А)"
+    return line
+
+
 def for_text(duration):
     """ " 3 год 10 хв" / " понад 3 год" for a (seconds, exact) duration, "" when unknown.
     "понад" when the state already held before the bot started watching it."""
@@ -255,15 +266,18 @@ def for_text(duration):
     return f" {logic.duration_text(seconds)}" if exact else f" понад {logic.duration_text(seconds)}"
 
 
-def battery_line(soc, watts, duration=None):
-    """'🔋 Батарея 80%, заряджається 45 хв: 1200 Вт'; either part may be unknown (None).
-    A full battery isn't "charging": the inverter only tops it up (Deye's app shows
-    "Static"). duration: (seconds, exact) of charging or discharging, if known."""
+def battery_line(soc, watts, duration=None, full_seconds=None):
+    """'🔋 Батарея 80%, заряджається: 1200 Вт, до 100% ≈ 1 год 40 хв'; either part may be
+    unknown (None). A full battery isn't "charging": the inverter only tops it up (Deye's
+    app shows "Static"). duration: (seconds, exact) of charging or discharging, if known;
+    while charging it's shown only when the time to 100% (full_seconds) isn't."""
     parts = [f"🔋 Батарея {soc:.0f}%" if soc is not None else "🔋 Батарея"]
     state = logic.battery_state(soc, watts)
     since = for_text(duration)
     if state == "full":
         parts.append("повністю заряджена")
+    elif state == "charging" and full_seconds is not None:
+        parts.append(f"заряджається: {-watts:.0f} Вт, до 100% ≈ {logic.duration_text(full_seconds)}")
     elif state == "charging":
         parts.append(f"заряджається{since}: {-watts:.0f} Вт")
     elif state == "discharging":
@@ -290,6 +304,8 @@ def status_message(
     high_on=255.0,
     cooldown_minutes=0,
     durations=None,
+    grid_power=None,
+    full_seconds=None,
 ):
     """wait_seconds: how long the voltage must still stay in range before the boiler
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
@@ -299,7 +315,9 @@ def status_message(
     on_at, high_on, cooldown_minutes: when an off boiler switches back on, named while
     the voltage (grid present, inverter on grid) is outside that window. durations: how
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
-    "heated": seconds the boiler has heated since it was switched on}."""
+    "heated": seconds the boiler has heated since it was switched on}. grid_power: W the
+    inverter draws from the grid (the house and the battery's charging), negative while
+    feeding it. full_seconds: time until the battery is full at its charging power."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
@@ -351,7 +369,9 @@ def status_message(
         if until:
             lines.append(f"⏳ Бойлер увімкнеться сам, {until}")
     if soc is not None or battery is not None:
-        lines.append(battery_line(soc, battery, durations.get("battery")))
+        lines.append(battery_line(soc, battery, durations.get("battery"), full_seconds))
+    if grid_power is not None and condition not in (None, "lost"):
+        lines.append(grid_power_line(grid_power, voltage))
     if load is not None:
         line = f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт"
         if load_amps is not None:

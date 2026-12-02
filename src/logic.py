@@ -108,6 +108,12 @@ def backup_load(data, sn, now, key="UPSLoadPower", max_age_seconds=180):
     return device_readings(data, sn, now, load_key=key, max_age_seconds=max_age_seconds).load
 
 
+def grid_power(data, sn, now, key="TotalGridPower", max_age_seconds=180):
+    """Power (W) the inverter draws from the grid, its own battery charging included,
+    or None. Positive while drawing from the grid, negative while feeding it."""
+    return device_readings(data, sn, now, grid_power_key=key, max_age_seconds=max_age_seconds).grid_power
+
+
 def battery_power(data, sn, now, key="BatteryPower", max_age_seconds=180):
     """Battery power (W) from the same response, or None. Deye's sign: negative while
     charging, positive while discharging."""
@@ -154,6 +160,7 @@ class Reading(NamedTuple):
     relay: str | None = None  # grid relay text: "Pull-in" or "Break"
     problem: tuple | None = None
     battery_voltage: float | None = None  # V
+    grid_power: float | None = None  # W drawn from the grid, negative while feeding it
 
 
 def device_readings(
@@ -166,6 +173,7 @@ def device_readings(
     battery_key="BatteryPower",
     relay_key="GridRelayStatus",
     battery_voltage_key="BatteryVoltage",
+    grid_power_key="TotalGridPower",
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
@@ -181,6 +189,7 @@ def device_readings(
         relay=_text(device, relay_key),
         problem=problem,
         battery_voltage=_reading(device, battery_voltage_key),
+        grid_power=_reading(device, grid_power_key),
     )
 
 
@@ -468,6 +477,16 @@ def battery_direction(soc, watts):
     around BATTERY_IDLE_WATTS, and every "idle" reading would restart "заряджається"."""
     state = battery_state(soc, watts)
     return state if state in ("charging", "discharging") else None
+
+
+def time_to_full(soc, watts, capacity_wh):
+    """Seconds until the battery reaches 100% at this charging power, or None when it
+    isn't charging or the charge or capacity is unknown. A rough figure: the power
+    tapers off near full, so the last percent or two take longer."""
+    if battery_state(soc, watts) != "charging" or soc is None or not capacity_wh or capacity_wh <= 0:
+        return None
+    missing_wh = max(BATTERY_FULL_PERCENT - soc, 0.0) / 100 * capacity_wh
+    return missing_wh / -watts * 3600
 
 
 def grid_presence(voltage):
