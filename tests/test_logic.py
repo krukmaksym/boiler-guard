@@ -470,6 +470,20 @@ class TimeToFullTest(unittest.TestCase):
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
 
 
+class InverterOwnWattsTest(unittest.TestCase):
+    def test_what_comes_in_minus_what_goes_out(self):
+        self.assertEqual(logic.inverter_own_watts(4150.0, 2130.0, -1900.0), 120.0)  # charging
+        self.assertEqual(logic.inverter_own_watts(-4150.0, 2130.0, -1900.0), 120.0)  # sign ignored
+        self.assertEqual(logic.inverter_own_watts(1500.0, 2000.0, 600.0), 100.0)  # discharging on grid
+        self.assertEqual(logic.inverter_own_watts(2200.0, 2130.0, 0.0), 70.0)
+
+    def test_none_when_unknown_or_negative(self):
+        self.assertIsNone(logic.inverter_own_watts(None, 2130.0, -1900.0))
+        self.assertIsNone(logic.inverter_own_watts(4150.0, None, -1900.0))
+        self.assertIsNone(logic.inverter_own_watts(4150.0, 2130.0, None))
+        self.assertIsNone(logic.inverter_own_watts(3900.0, 2130.0, -1900.0))  # readings out of step
+
+
 class DeviceReadingsTest(unittest.TestCase):
     def test_matches_the_single_value_functions(self):
         with_load = deye()

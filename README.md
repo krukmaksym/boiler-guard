@@ -22,11 +22,11 @@ Every minute:
    - Only the grid key is used: `LoadVoltage*`/`ACVoltage*` are the inverter's own
      output and stay at ~230 V on battery.
 2. Compute the desired plug state with hysteresis on both sides:
-   - `ON_VOLTAGE` (210 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
+   - `ON_VOLTAGE` (215 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
      `OFF_VOLTAGE` must be larger than the drop the boiler's own ~1.7 kW causes on a
      weak grid (11–13 V here); smaller, and the boiler pulls the voltage under
      `OFF_VOLTAGE` right after switching on and cycles.
-   - `< OFF_VOLTAGE` (195 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
+   - `< OFF_VOLTAGE` (200 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
      while the inverter has opened its grid relay because the voltage is out of its
      range and runs the house from the battery. Set `HIGH_OFF_VOLTAGE` to the
      inverter's "Grid V High (Normal)" and `HIGH_ON_VOLTAGE` to "Grid V High
@@ -202,7 +202,9 @@ Send `/status` in the chat and the bot replies within a minute (within seconds i
 [webhook mode](#instant-replies-telegram-webhook-optional)) with
 grid voltage, the boiler's real on/off state, its live power draw, battery charge,
 the power drawn from the grid (`GRID_POWER_KEY`, default `TotalGridPower`: the house plus
-the battery's charging, with its current at the grid voltage; shown while grid is present),
+the battery's charging, with its current at the grid voltage; shown while grid is present)
+and, from it, the inverter's own use (grid + battery − backup load, with Deye's battery
+sign: its electronics and conversion losses; hidden when the readings don't add up),
 the load on the inverter's backup output (`BACKUP_LOAD_KEY`, default `UPSLoadPower`) with
 the battery current it would need on battery alone (load / `BatteryVoltage`, plus ~5%
 inverter losses; compare it with the inverter's "Max A Discharge" setting),
