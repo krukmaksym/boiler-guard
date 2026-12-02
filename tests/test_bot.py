@@ -256,9 +256,8 @@ class StatusMessageTest(unittest.TestCase):
     def test_grid_power_line(self):
         text = bot.status_message(230.0, "on", 80.0, grid_power=2415.0, load=640.0)
         self.assertIn("🔌 Споживання з мережі: 2415 Вт (≈10 А)\n🏠 Навантаження", text)
-        self.assertIn(
-            "🔌 Інвертор віддає в мережу: 300 Вт", bot.status_message(230.0, "on", 80.0, grid_power=-300.0)
-        )
+        negative = bot.status_message(230.0, "on", 80.0, grid_power=-2415.0)  # no solar: still drawn
+        self.assertIn("🔌 Споживання з мережі: 2415 Вт (≈10 А)", negative)
         self.assertNotIn("🔌", bot.status_message(0.0, "off", 80.0, grid_power=3.0))  # an outage
         self.assertNotIn("🔌", bot.status_message(230.0, "on", 80.0))  # unknown
 

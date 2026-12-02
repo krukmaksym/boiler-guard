@@ -110,7 +110,7 @@ def backup_load(data, sn, now, key="UPSLoadPower", max_age_seconds=180):
 
 def grid_power(data, sn, now, key="TotalGridPower", max_age_seconds=180):
     """Power (W) the inverter draws from the grid, its own battery charging included,
-    or None. Positive while drawing from the grid, negative while feeding it."""
+    or None. Deye's sign; with no solar panels it never feeds the grid."""
     return device_readings(data, sn, now, grid_power_key=key, max_age_seconds=max_age_seconds).grid_power
 
 
@@ -160,7 +160,7 @@ class Reading(NamedTuple):
     relay: str | None = None  # grid relay text: "Pull-in" or "Break"
     problem: tuple | None = None
     battery_voltage: float | None = None  # V
-    grid_power: float | None = None  # W drawn from the grid, negative while feeding it
+    grid_power: float | None = None  # W drawn from the grid
 
 
 def device_readings(

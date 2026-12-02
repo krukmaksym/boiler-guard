@@ -248,9 +248,9 @@ def power_line(watts):
 
 def grid_power_line(watts, voltage):
     """'🔌 Споживання з мережі: 2400 Вт (≈10 А)', the inverter's whole draw: the house and
-    the battery's charging. Feeding power back reads as such."""
-    if watts < 0:
-        return f"🔌 Інвертор віддає в мережу: {-watts:.0f} Вт"
+    the battery's charging. With no solar panels it never feeds the grid, so the sign
+    is ignored: whichever way Deye signs it, the value is drawn from the grid."""
+    watts = abs(watts)
     line = f"🔌 Споживання з мережі: {watts:.0f} Вт"
     if voltage:
         line += f" (≈{watts / voltage:.0f} А)"
@@ -316,8 +316,8 @@ def status_message(
     the voltage (grid present, inverter on grid) is outside that window. durations: how
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
     "heated": seconds the boiler has heated since it was switched on}. grid_power: W the
-    inverter draws from the grid (the house and the battery's charging), negative while
-    feeding it. full_seconds: time until the battery is full at its charging power."""
+    inverter draws from the grid (the house and the battery's charging), either sign.
+    full_seconds: time until the battery is full at its charging power."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
