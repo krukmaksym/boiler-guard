@@ -37,6 +37,9 @@ def press(update_id, data="boiler:off", user_id=ADMIN, chat_id=CHAT, panel_date=
     }
 
 
+LIMITS = {"off_below": 205.0, "high_off": 265.0, "on_at": 210.0, "high_on": 255.0}
+
+
 class CommandParsingTest(unittest.TestCase):
     def test_command_of(self):
         self.assertEqual(bot.command_of("/status"), "/status")
@@ -150,7 +153,8 @@ class AdminButtonsTest(unittest.TestCase):
 
     def test_refused_on_says_why(self):
         def reply(voltage, off_grid=False):
-            return bot.control_message("on", None, False, voltage=voltage, off_grid=off_grid)
+            limits = {"on_at": 210.0, "high_on": 255.0}
+            return bot.control_message("on", None, False, voltage=voltage, off_grid=off_grid, limits=limits)
 
         self.assertEqual(reply(240.0, off_grid=True), bot.AUTO_WAIT_OFF_GRID_MESSAGE)
         self.assertIn("напруга (196 В) нижча за поріг увімкнення бойлера (210 В)", reply(196.0))
@@ -158,10 +162,19 @@ class AdminButtonsTest(unittest.TestCase):
         self.assertIn("напруга (209 В) нижча за поріг увімкнення бойлера (210 В)", band)
         self.assertIn("коли напруга підніметься до 210 В.", band)
         self.assertNotIn("поза нормою", band)
+        # Thresholds unknown (a config error): no guessed numbers.
+        unknown = bot.control_message("on", None, False, voltage=196.0)
+        self.assertEqual(unknown, bot.AUTO_WAIT_CONFIG_MESSAGE)
         high = reply(258.0)
         self.assertIn("напруга (258 В) вища за поріг увімкнення бойлера (255 В)", high)
         self.assertIn("коли напруга опуститься до 255 В.", high)
-        waits = bot.control_message("on", None, False, voltage=209.0, limits={"cooldown_minutes": 10})
+        waits = bot.control_message(
+            "on",
+            None,
+            False,
+            voltage=209.0,
+            limits={"on_at": 210.0, "high_on": 255.0, "cooldown_minutes": 10},
+        )
         self.assertIn("підніметься до 210 В і протримається 10 хв.", waits)
         for no_grid in (None, 0.0):
             self.assertEqual(reply(no_grid), bot.AUTO_WAIT_MESSAGE)
@@ -209,11 +222,11 @@ class StatusMessageTest(unittest.TestCase):
         self.assertNotIn("Ручний режим", bot.status_message(226.0, "on", 80.0))
 
     def test_low_and_high_voltage_with_grid_present(self):
-        low = bot.status_message(190.0, "off", 80.0)
+        low = bot.status_message(190.0, "off", 80.0, **LIMITS)
         self.assertIn("Світло є, але напруга занизька для бойлера: 190 В\n", low)
         self.assertNotIn("поріг", low)  # only the ⏳ line names a threshold: the switch-on one
         self.assertNotIn("Інвертор", low)  # its own low limit (180 V) is far below OFF_VOLTAGE
-        high = bot.status_message(268.0, "off", 80.0)
+        high = bot.status_message(268.0, "off", 80.0, **LIMITS)
         self.assertIn("Світло є, але напруга зависока для бойлера: 268 В\n", high)
         self.assertNotIn("поріг", high)
         self.assertIn("Інвертор відключився від мережі", high)  # relay unknown: by voltage
@@ -279,6 +292,24 @@ class StatusMessageTest(unittest.TestCase):
         computed = bot.status_message(215.2, "on", 93.0, grid_power=1173.0)
         self.assertIn("🔌 Споживання з мережі: 1173 Вт (≈5 А)", computed)
 
+    def test_grid_current_out_of_step_is_ignored(self):
+        def line(amps):
+            return bot.grid_power_line(2400.0, 240.0, amps)
+
+        self.assertEqual(line(10.4), "🔌 Споживання з мережі: 2400 Вт (≈10 А)")  # measured
+        self.assertEqual(line(0.0), "🔌 Споживання з мережі: 2400 Вт (≈10 А)")  # stale or zero: computed
+        self.assertEqual(line(40.0), "🔌 Споживання з мережі: 2400 Вт (≈10 А)")  # far too big: computed
+        self.assertEqual(line(-11.0), "🔌 Споживання з мережі: 2400 Вт (≈11 А)")  # either sign
+        self.assertEqual(bot.grid_power_line(0.0, 240.0, 0.0), "🔌 Споживання з мережі: 0 Вт (≈0 А)")
+
+    def test_no_grid_line_while_off_grid(self):
+        cut_off = bot.status_message(270.0, "off", 80.0, grid_power=150.0, relay="Break", **LIMITS)
+        self.assertIn("Інвертор відключився від мережі", cut_off)
+        self.assertNotIn("Споживання з мережі", cut_off)
+        idle = bot.status_message(150.0, "off", 80.0, grid_power=0.0, **LIMITS)  # relay unknown
+        self.assertIn("Інвертор відключився від мережі", idle)
+        self.assertNotIn("Споживання з мережі", idle)
+
     def test_load_line_with_ac_and_battery_current(self):
         text = bot.status_message(223.0, "on", 100.0, load=3405.0, load_amps=64.2)
         self.assertIn(
@@ -293,12 +324,12 @@ class StatusMessageTest(unittest.TestCase):
     def test_cooldown_line_only_while_in_range(self):
         # Right after a dip the saved wait lags behind this reading.
         countdown = "Напруга в нормі"
-        self.assertNotIn(countdown, bot.status_message(196.0, "off", 80.0, wait_seconds=290))
+        self.assertNotIn(countdown, bot.status_message(196.0, "off", 80.0, wait_seconds=290, **LIMITS))
         self.assertNotIn(countdown, bot.status_message(240.0, "off", 80.0, wait_seconds=290, relay="Break"))
         self.assertIn(countdown, bot.status_message(240.0, "off", 80.0, wait_seconds=290, relay="Pull-in"))
 
     def test_the_screenshot_of_2026_11_07(self):
-        text = bot.status_message(191.0, "off", 41.0, on_at=220.0, cooldown_minutes=10)
+        text = bot.status_message(191.0, "off", 41.0, **{**LIMITS, "on_at": 220.0}, cooldown_minutes=10)
         self.assertIn("📉 Світло є, але напруга занизька для бойлера: 191 В\n", text)
         self.assertIn(
             "⏳ Бойлер увімкнеться сам, коли напруга підніметься до 220 В і протримається 10 хв", text
@@ -307,7 +338,7 @@ class StatusMessageTest(unittest.TestCase):
 
     def test_why_an_off_boiler_stays_off(self):
         def text(voltage, plug="off", **kwargs):
-            return bot.status_message(voltage, plug, 80.0, cooldown_minutes=10, **kwargs)
+            return bot.status_message(voltage, plug, 80.0, cooldown_minutes=10, **LIMITS, **kwargs)
 
         self.assertIn(
             "⏳ Бойлер увімкнеться сам, коли напруга підніметься до 210 В і протримається 10 хв", text(209.0)
@@ -324,6 +355,10 @@ class StatusMessageTest(unittest.TestCase):
             text(None),
         ):
             self.assertNotIn("Бойлер увімкнеться сам", quiet)
+        # Thresholds unknown (a config error): no guessed numbers, no "low".
+        unknown = bot.status_message(196.0, "off", 80.0, cooldown_minutes=10)
+        self.assertIn("💡 Світло є (мережа 196 В)", unknown)
+        self.assertNotIn("Бойлер увімкнеться сам", unknown)
 
     def test_durations(self):
         def text(**kwargs):
@@ -352,7 +387,7 @@ class StatusMessageTest(unittest.TestCase):
         self.assertIn("💡 Світло є (мережа 216 В)", plain)
         self.assertIn("🔥 Бойлер увімкнений\n", plain)
         self.assertIn("заряджається: 1031 Вт", plain)
-        low = bot.status_message(191.0, "off", 41.0, durations={"grid": (7200, True)})
+        low = bot.status_message(191.0, "off", 41.0, durations={"grid": (7200, True)}, **LIMITS)
         self.assertIn("📉 Світло є 2 год, але напруга занизька для бойлера: 191 В", low)
 
     def test_cooldown_line(self):

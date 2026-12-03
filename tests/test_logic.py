@@ -482,6 +482,18 @@ class TimeToFullTest(unittest.TestCase):
         self.assertIsNone(logic.time_to_full(80.0, -1000.0, 0))
 
 
+class OffGridTest(unittest.TestCase):
+    def test_by_relay_then_voltage_then_grid_power(self):
+        self.assertIsNone(logic.off_grid(None, "Break"))
+        self.assertTrue(logic.off_grid(0.0, "Pull-in"))  # no grid at all
+        self.assertTrue(logic.off_grid(230.0, "Break"))
+        self.assertFalse(logic.off_grid(268.0, "Pull-in"))  # the relay says it's on grid
+        self.assertTrue(logic.off_grid(268.0, None))  # relay unknown: above its high limit
+        self.assertTrue(logic.off_grid(150.0, None, grid_power=0.0))  # nothing drawn
+        self.assertFalse(logic.off_grid(150.0, None, grid_power=1200.0))
+        self.assertFalse(logic.off_grid(230.0, None))  # nothing says otherwise
+
+
 class TimeToEmptyTest(unittest.TestCase):
     def test_ah_left_over_the_discharging_current(self):
         self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, 20.0), 3 * 3600)

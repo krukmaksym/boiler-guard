@@ -461,11 +461,15 @@ class Default(WorkerEntrypoint):
         """BATTERY_EMPTY_PERCENT: the charge at which the inverter stops running the house
         from the battery (Deye's "Shutdown"), for /status's time to it: a whole percent,
         0-99; the default when unset or anything else."""
+        raw = self.var("BATTERY_EMPTY_PERCENT", BATTERY_EMPTY_PERCENT)
         try:
-            value = int(self.var("BATTERY_EMPTY_PERCENT", BATTERY_EMPTY_PERCENT))
+            value = int(raw)
         except ValueError:
+            value = None
+        if value is None or not 0 <= value <= 99:
+            log(f"BATTERY_EMPTY_PERCENT={raw!r} is not a whole percent 0-99; using {BATTERY_EMPTY_PERCENT}")
             return int(BATTERY_EMPTY_PERCENT)
-        return value if 0 <= value <= 99 else int(BATTERY_EMPTY_PERCENT)
+        return value
 
     def boiler_watts(self, voltage=None):
         """The boiler's heating power at this grid voltage: BOILER_WATTS is its power at
@@ -857,7 +861,12 @@ class Default(WorkerEntrypoint):
                 run.get("battery_current"),
                 run.get("battery_voltage"),
             )
-            if logic.grid_presence(run.get("voltage")) == "absent" or logic.relay_open(run.get("relay"))
+            if logic.off_grid(
+                run.get("voltage"),
+                run.get("relay"),
+                self.reply_limits(with_off=True).get("high_off", float("inf")),
+                run.get("grid_power"),
+            )
             else None,
             "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),

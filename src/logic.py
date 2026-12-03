@@ -491,6 +491,15 @@ def battery_direction(soc, watts):
 CURRENT_MATCH_RATIO = 2.0  # Deye's current times the voltage may differ from its power by this factor
 
 
+def current_matches(amps, computed):
+    """True when a measured current (A, unsigned) agrees with the one computed from the
+    power: within CURRENT_MATCH_RATIO either way. A reading taken as the load jumps, or
+    a stale or zero one, may not."""
+    if not amps or not computed or computed <= 0:
+        return False
+    return 1 / CURRENT_MATCH_RATIO <= abs(amps) / computed <= CURRENT_MATCH_RATIO
+
+
 def _battery_current(watts, amps, volts):
     """The battery current (A, unsigned): Deye's measured one when it agrees with the
     power (same sign, Deye's: negative while charging, and current x voltage within
@@ -498,9 +507,8 @@ def _battery_current(watts, amps, volts):
     power over the battery voltage (volts, else the nominal pack voltage)."""
     volts = volts if volts and volts > 0 else NOMINAL_BATTERY_VOLTS
     computed = abs(watts) / volts
-    if amps and (amps > 0) == (watts > 0):
-        if 1 / CURRENT_MATCH_RATIO <= abs(amps) / computed <= CURRENT_MATCH_RATIO:
-            return abs(amps)
+    if amps and (amps > 0) == (watts > 0) and current_matches(amps, computed):
+        return abs(amps)
     return computed
 
 
@@ -527,6 +535,25 @@ def time_to_empty(soc, watts, capacity_ah, empty_percent, amps=None, volts=None)
         return None
     left_ah = (soc - empty_percent) / 100 * capacity_ah
     return left_ah / _battery_current(watts, amps, volts) * 3600
+
+
+GRID_IDLE_WATTS = 10  # grid power below this, with grid present: the inverter isn't drawing from it
+
+
+def off_grid(voltage, relay, high_off=265.0, grid_power=None):
+    """True when the inverter runs the house from the battery: no grid, or its grid
+    relay open ("Break"). With the relay not reported: a voltage above high_off (its
+    own limit), or nothing drawn from a present grid (at any voltage, e.g. under its
+    low limit). False on grid; None without a reading."""
+    condition = grid_condition(voltage, float("-inf"), high_off)
+    if condition is None:
+        return None
+    if condition == "lost":
+        return True
+    opened = relay_open(relay)
+    if opened is not None:
+        return opened
+    return condition == "high" or (grid_power is not None and abs(grid_power) < GRID_IDLE_WATTS)
 
 
 def grid_presence(voltage):

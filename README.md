@@ -23,9 +23,11 @@ Every minute:
      output and stay at ~230 V on battery.
 2. Compute the desired plug state with hysteresis on both sides:
    - `ON_VOLTAGE` (205 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
-     `OFF_VOLTAGE` must be larger than the drop the boiler's own ~1.7 kW causes on a
-     weak grid (11–13 V here); smaller, and the boiler pulls the voltage under
-     `OFF_VOLTAGE` right after switching on and cycles.
+     `OFF_VOLTAGE` should be larger than the drop the boiler's own ~1.7 kW causes on a
+     weak grid (11–13 V here); smaller, and the boiler can pull the voltage under
+     `OFF_VOLTAGE` right after switching on. The 10 V gap here is a deliberate
+     trade-off (see `wrangler.toml`): on a 205–208 V grid the boiler may switch off
+     again, and the cooldown keeps such retries 10+ minutes apart.
    - `< OFF_VOLTAGE` (195 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
      while the inverter has opened its grid relay because the voltage is out of its
      range and runs the house from the battery. Set `HIGH_OFF_VOLTAGE` to the
