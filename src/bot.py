@@ -75,6 +75,10 @@ AUTO_WAIT_MESSAGE = (
     "🔌 Автоматичний режим відновлено. Зараз світла немає (або немає свіжих даних від "
     "інвертора), тому бойлер не вмикається від батареї. Він увімкнеться сам, коли буде світло."
 )
+AUTO_WAIT_CONFIG_MESSAGE = (
+    "🔌 Автоматичний режим відновлено. Світло є, але бойлер поки не вмикається: "
+    "помилка в налаштуваннях порогів напруги. Подробиці — в журналі Worker."
+)
 AUTO_WAIT_OFF_GRID_MESSAGE = (
     "🔌 Автоматичний режим відновлено. Зараз інвертор відключений від мережі і живить дім "
     "від батареї, тому бойлер не вмикається. Він увімкнеться сам, коли інвертор знову "
@@ -82,10 +86,13 @@ AUTO_WAIT_OFF_GRID_MESSAGE = (
 )
 
 
-def auto_wait_voltage_message(voltage, on_at=210.0, high_on=255.0, cooldown_minutes=0):
+def auto_wait_voltage_message(voltage, on_at=None, high_on=None, cooldown_minutes=0):
     """Grid is present, but its voltage keeps the boiler off: below ON_VOLTAGE (too low,
     or not yet back up after a low-voltage switch-off) or above HIGH_ON_VOLTAGE. Names
-    the exact threshold, since e.g. 209 V is not "out of range", just not high enough."""
+    the exact threshold, since e.g. 209 V is not "out of range", just not high enough.
+    Thresholds unknown (a config error): names none, rather than guess."""
+    if on_at is None or high_on is None:
+        return AUTO_WAIT_CONFIG_MESSAGE
     if voltage > high_on:
         reason = f"напруга ({voltage:.0f} В) вища за поріг увімкнення бойлера ({high_on:.0f} В)"
     else:
@@ -94,9 +101,11 @@ def auto_wait_voltage_message(voltage, on_at=210.0, high_on=255.0, cooldown_minu
     return f"🔌 Автоматичний режим відновлено. Світло є, але {reason}. Він увімкнеться сам, {until}."
 
 
-def switch_on_when(voltage, on_at=210.0, high_on=255.0, cooldown_minutes=0):
+def switch_on_when(voltage, on_at=None, high_on=None, cooldown_minutes=0):
     """'коли напруга підніметься до 210 В і протримається 10 хв' (or 'опуститься до'),
-    or None when the voltage is already within [on_at, high_on]."""
+    or None when the voltage is already within [on_at, high_on] or they're unknown."""
+    if on_at is None or high_on is None:
+        return None
     wait = f" і протримається {cooldown_minutes} хв" if cooldown_minutes else ""
     if voltage > high_on:
         return f"коли напруга опуститься до {high_on:.0f} В{wait}"
@@ -240,6 +249,9 @@ def not_admin_message(user_id, configured):
     return f"🔒 Керувати бойлером може лише адміністратор. Ваш Telegram ID: {user_id}"
 
 
+OUTPUT_VOLTS = 230.0  # the inverter's own output voltage off grid
+
+
 def power_line(watts):
     if watts >= HEATING_WATTS:
         return f"⚡️ Потужність: {watts:.0f} Вт (гріє воду)"
@@ -250,13 +262,15 @@ def grid_power_line(watts, voltage, amps=None):
     """'🔌 Споживання з мережі: 2400 Вт (≈10 А)', the inverter's whole draw: the house and
     the battery's charging. With no solar panels it never feeds the grid, so the sign
     is ignored: whichever way Deye signs it, the value is drawn from the grid. amps:
-    Deye's measured grid current; without it, the power over the grid voltage."""
+    Deye's measured grid current, when it agrees with the power over the grid voltage
+    (logic.current_matches); else that computed current."""
     watts = abs(watts)
     line = f"🔌 Споживання з мережі: {watts:.0f} Вт"
-    if amps is not None:
+    computed = watts / voltage if voltage else None
+    if logic.current_matches(amps, computed):
         line += f" (≈{abs(amps):.0f} А)"
-    elif voltage:
-        line += f" (≈{watts / voltage:.0f} А)"
+    elif computed is not None:
+        line += f" (≈{computed:.0f} А)"
     return line
 
 
@@ -298,17 +312,17 @@ def status_message(
     voltage,
     plug,
     soc,
-    off_below=205.0,
+    off_below=None,
     manual_off=False,
     power=None,
     load=None,
-    high_off=265.0,
+    high_off=None,
     wait_seconds=None,
     battery=None,
     relay=None,
     load_amps=None,
-    on_at=210.0,
-    high_on=255.0,
+    on_at=None,
+    high_on=None,
     cooldown_minutes=0,
     durations=None,
     grid_power=None,
@@ -321,7 +335,8 @@ def status_message(
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
     battery power in W, Deye's sign (negative while charging). relay: the inverter's
     grid relay status text from Deye ("Pull-in" while connected), or None. load_amps:
-    battery current the backup load would need on battery alone, shown with the load.
+    the DC battery current the backup load needs on battery alone, shown after the load
+    and its AC current ("було б" while on grid).
     on_at, high_on, cooldown_minutes: when an off boiler switches back on, named while
     the voltage (grid present, inverter on grid) is outside that window. durations: how
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
@@ -334,6 +349,9 @@ def status_message(
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
+    # Thresholds unknown (a config error): only "lost" or present, no guessed limits.
+    off_below = off_below if off_below is not None else float("-inf")
+    high_off = high_off if high_off is not None else float("inf")
     condition = logic.grid_condition(voltage, off_below, high_off)
     if condition is None:
         lines.append("❔ Немає свіжих даних від інвертора Deye")
@@ -349,7 +367,8 @@ def status_message(
     else:
         lines.append(f"💡 Світло є{grid_for} (мережа {voltage:.0f} В)")
     disconnected = logic.relay_open(relay)
-    if condition not in (None, "lost") and (disconnected or (disconnected is None and condition == "high")):
+    on_battery = logic.off_grid(voltage, relay, high_off)
+    if condition not in (None, "lost") and on_battery:
         lines.append("⚠️ Інвертор відключився від мережі й живить дім від батареї")
     if plug == "on":
         line = f"🔥 Бойлер увімкнений{for_text(durations.get('boiler'))}"
@@ -385,12 +404,19 @@ def status_message(
         lines.append(
             battery_line(soc, battery, durations.get("battery"), full_seconds, empty_seconds, empty_percent)
         )
-    if grid_power is not None and condition not in (None, "lost"):
+    if grid_power is not None and condition not in (None, "lost") and not on_battery:
         lines.append(grid_power_line(grid_power, voltage, grid_current))
     if load is not None:
-        line = f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт"
+        # AC through the output: the grid's voltage passes through while on grid; off
+        # grid the inverter makes its own ~230 V.
+        ac_volts = voltage if voltage and not on_battery else OUTPUT_VOLTS
+        line = (
+            f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт (≈{max(load, 0) / ac_volts:.0f} А)"
+        )
         if load_amps is not None:
-            line += f" (≈{load_amps:.0f} А)"
+            line += (
+                f", з батареї ≈{load_amps:.0f} А" if on_battery else f", з батареї було б ≈{load_amps:.0f} А"
+            )
         lines.append(line)
     if voltage is None:
         lines.append("⚠️ Автоматичний захист тимчасово не працює")

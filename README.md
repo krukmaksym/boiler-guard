@@ -23,9 +23,11 @@ Every minute:
      output and stay at ~230 V on battery.
 2. Compute the desired plug state with hysteresis on both sides:
    - `ON_VOLTAGE` (205 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
-     `OFF_VOLTAGE` must be larger than the drop the boiler's own ~1.7 kW causes on a
-     weak grid (11–13 V here); smaller, and the boiler pulls the voltage under
-     `OFF_VOLTAGE` right after switching on and cycles.
+     `OFF_VOLTAGE` should be larger than the drop the boiler's own ~1.7 kW causes on a
+     weak grid (11–13 V here); smaller, and the boiler can pull the voltage under
+     `OFF_VOLTAGE` right after switching on. The 10 V gap here is a deliberate
+     trade-off (see `wrangler.toml`): on a 205–208 V grid the boiler may switch off
+     again, and the cooldown keeps such retries 10+ minutes apart.
    - `< OFF_VOLTAGE` (195 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
      while the inverter has opened its grid relay because the voltage is out of its
      range and runs the house from the battery. Set `HIGH_OFF_VOLTAGE` to the
@@ -205,8 +207,10 @@ the power drawn from the grid (`GRID_POWER_KEY`, default `TotalGridPower`: the h
 the battery's charging, with the grid current `GRID_CURRENT_KEY`, default `GridCurrentL1L2`,
 or else the power over the grid voltage; shown while grid is present),
 the load on the inverter's backup output (`BACKUP_LOAD_KEY`, default `UPSLoadPower`) with
-the battery current it would need on battery alone (load / `BatteryVoltage`, plus ~5%
-inverter losses; compare it with the inverter's "Max A Discharge" setting),
+its AC current (load / grid voltage on grid, / 230 V off grid; compare it with the
+inverter's passthrough limit) and the DC battery current it needs on battery alone
+(load / `BatteryVoltage`, plus ~5% inverter losses; "було б" while on grid; compare it
+with the inverter's "Max A Discharge" setting),
 whether the battery is charging or discharging and at what power (`BATTERY_POWER_KEY`,
 default `BatteryPower`, negative while charging), while charging roughly how long until 100%
 at the current rate (the missing Ah of Deye's `BATTERY_CAPACITY_KEY`, default

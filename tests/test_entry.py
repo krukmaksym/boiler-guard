@@ -507,14 +507,18 @@ class VoltageCooldownTest(EntryTestCase):
         self.assertAlmostEqual(snapshot["empty_seconds"], 3 * 3600)  # 60 Ah at 20 A
         worker.env.BATTERY_EMPTY_PERCENT = "40"
         self.assertAlmostEqual((await worker.status_snapshot(run))["empty_seconds"], 1.5 * 3600)
-        for bad in ("12.5", "100", "-1", "x"):
+        for bad in ("12.5", "100", "-1", "20%"):
             worker.env.BATTERY_EMPTY_PERCENT = bad
-            self.assertEqual((await worker.status_snapshot(run))["empty_percent"], 10)
+            with mock.patch.object(entry, "log") as logged:
+                self.assertEqual((await worker.status_snapshot(run))["empty_percent"], 10)
+            self.assertIn(repr(bad), logged.call_args.args[0])
 
     async def test_no_time_to_the_shutdown_charge_on_grid(self):
         worker = self.worker()
         run = {"voltage": 230.0, "soc": 70.0, "battery": 1000.0, "battery_capacity_ah": 100.0}
         self.assertIsNone((await worker.status_snapshot(run))["empty_seconds"])  # Deye stops at "Low Batt"
+        run["grid_power"] = 0.0  # nothing drawn, relay unknown: no guess, the battery may cover the house
+        self.assertIsNone((await worker.status_snapshot(run))["empty_seconds"])
         run["relay"] = "Break"  # grid present, but the inverter has disconnected from it
         self.assertAlmostEqual(
             (await worker.status_snapshot(run))["empty_seconds"], 60 / (1000 / 51.2) * 3600
