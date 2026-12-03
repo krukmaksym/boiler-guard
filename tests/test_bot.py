@@ -306,9 +306,9 @@ class StatusMessageTest(unittest.TestCase):
         cut_off = bot.status_message(270.0, "off", 80.0, grid_power=150.0, relay="Break", **LIMITS)
         self.assertIn("Інвертор відключився від мережі", cut_off)
         self.assertNotIn("Споживання з мережі", cut_off)
-        idle = bot.status_message(150.0, "off", 80.0, grid_power=0.0, **LIMITS)  # relay unknown
-        self.assertIn("Інвертор відключився від мережі", idle)
-        self.assertNotIn("Споживання з мережі", idle)
+        idle = bot.status_message(230.0, "off", 80.0, grid_power=0.0, **LIMITS)  # relay unknown: no guess
+        self.assertNotIn("Інвертор відключився від мережі", idle)
+        self.assertIn("Споживання з мережі: 0 Вт", idle)
 
     def test_load_line_with_ac_and_battery_current(self):
         text = bot.status_message(223.0, "on", 100.0, load=3405.0, load_amps=64.2)

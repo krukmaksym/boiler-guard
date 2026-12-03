@@ -489,8 +489,7 @@ class OffGridTest(unittest.TestCase):
         self.assertTrue(logic.off_grid(230.0, "Break"))
         self.assertFalse(logic.off_grid(268.0, "Pull-in"))  # the relay says it's on grid
         self.assertTrue(logic.off_grid(268.0, None))  # relay unknown: above its high limit
-        self.assertTrue(logic.off_grid(150.0, None, grid_power=0.0))  # nothing drawn
-        self.assertFalse(logic.off_grid(150.0, None, grid_power=1200.0))
+        self.assertFalse(logic.off_grid(150.0, None))  # relay unknown: no guess below the high limit
         self.assertFalse(logic.off_grid(230.0, None))  # nothing says otherwise
 
 

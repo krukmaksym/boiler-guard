@@ -367,7 +367,7 @@ def status_message(
     else:
         lines.append(f"💡 Світло є{grid_for} (мережа {voltage:.0f} В)")
     disconnected = logic.relay_open(relay)
-    on_battery = logic.off_grid(voltage, relay, high_off, grid_power)
+    on_battery = logic.off_grid(voltage, relay, high_off)
     if condition not in (None, "lost") and on_battery:
         lines.append("⚠️ Інвертор відключився від мережі й живить дім від батареї")
     if plug == "on":

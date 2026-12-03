@@ -537,14 +537,12 @@ def time_to_empty(soc, watts, capacity_ah, empty_percent, amps=None, volts=None)
     return left_ah / _battery_current(watts, amps, volts) * 3600
 
 
-GRID_IDLE_WATTS = 10  # grid power below this, with grid present: the inverter isn't drawing from it
-
-
-def off_grid(voltage, relay, high_off=265.0, grid_power=None):
+def off_grid(voltage, relay, high_off=265.0):
     """True when the inverter runs the house from the battery: no grid, or its grid
-    relay open ("Break"). With the relay not reported: a voltage above high_off (its
-    own limit), or nothing drawn from a present grid (at any voltage, e.g. under its
-    low limit). False on grid; None without a reading."""
+    relay open ("Break"). With the relay not reported, only a voltage above high_off
+    (its own limit) says so: nothing drawn from the grid doesn't, since the battery can
+    cover the house while the inverter stays on grid. False on grid; None without a
+    reading."""
     condition = grid_condition(voltage, float("-inf"), high_off)
     if condition is None:
         return None
@@ -553,7 +551,7 @@ def off_grid(voltage, relay, high_off=265.0, grid_power=None):
     opened = relay_open(relay)
     if opened is not None:
         return opened
-    return condition == "high" or (grid_power is not None and abs(grid_power) < GRID_IDLE_WATTS)
+    return condition == "high"
 
 
 def grid_presence(voltage):

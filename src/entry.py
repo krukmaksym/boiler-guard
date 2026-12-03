@@ -865,7 +865,6 @@ class Default(WorkerEntrypoint):
                 run.get("voltage"),
                 run.get("relay"),
                 self.reply_limits(with_off=True).get("high_off", float("inf")),
-                run.get("grid_power"),
             )
             else None,
             "empty_percent": self.battery_empty_percent(),

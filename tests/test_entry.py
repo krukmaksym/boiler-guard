@@ -517,12 +517,8 @@ class VoltageCooldownTest(EntryTestCase):
         worker = self.worker()
         run = {"voltage": 230.0, "soc": 70.0, "battery": 1000.0, "battery_capacity_ah": 100.0}
         self.assertIsNone((await worker.status_snapshot(run))["empty_seconds"])  # Deye stops at "Low Batt"
-        run["grid_power"] = 0.0  # relay unknown, nothing drawn from a present grid (150 V)
-        run["voltage"] = 150.0
-        self.assertAlmostEqual(
-            (await worker.status_snapshot(run))["empty_seconds"], 60 / (1000 / 51.2) * 3600
-        )
-        run.update(voltage=230.0, grid_power=None)
+        run["grid_power"] = 0.0  # nothing drawn, relay unknown: no guess, the battery may cover the house
+        self.assertIsNone((await worker.status_snapshot(run))["empty_seconds"])
         run["relay"] = "Break"  # grid present, but the inverter has disconnected from it
         self.assertAlmostEqual(
             (await worker.status_snapshot(run))["empty_seconds"], 60 / (1000 / 51.2) * 3600
