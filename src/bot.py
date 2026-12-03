@@ -240,6 +240,9 @@ def not_admin_message(user_id, configured):
     return f"🔒 Керувати бойлером може лише адміністратор. Ваш Telegram ID: {user_id}"
 
 
+OUTPUT_VOLTS = 230.0  # the inverter's own output voltage off grid
+
+
 def power_line(watts):
     if watts >= HEATING_WATTS:
         return f"⚡️ Потужність: {watts:.0f} Вт (гріє воду)"
@@ -321,7 +324,8 @@ def status_message(
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
     battery power in W, Deye's sign (negative while charging). relay: the inverter's
     grid relay status text from Deye ("Pull-in" while connected), or None. load_amps:
-    battery current the backup load would need on battery alone, shown with the load.
+    the DC battery current the backup load needs on battery alone, shown after the load
+    and its AC current ("було б" while on grid).
     on_at, high_on, cooldown_minutes: when an off boiler switches back on, named while
     the voltage (grid present, inverter on grid) is outside that window. durations: how
     long things have been as they are, {"grid"|"battery"|"boiler": (seconds, exact),
@@ -388,9 +392,17 @@ def status_message(
     if grid_power is not None and condition not in (None, "lost"):
         lines.append(grid_power_line(grid_power, voltage, grid_current))
     if load is not None:
-        line = f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт"
+        # AC through the output: the grid's voltage passes through while on grid; off
+        # grid the inverter makes its own ~230 V.
+        off_grid = condition == "lost" or disconnected is True
+        ac_volts = voltage if voltage and not off_grid else OUTPUT_VOLTS
+        line = (
+            f"🏠 Навантаження на резервний вихід інвертора: {load:.0f} Вт (≈{max(load, 0) / ac_volts:.0f} А)"
+        )
         if load_amps is not None:
-            line += f" (≈{load_amps:.0f} А)"
+            line += (
+                f", з батареї ≈{load_amps:.0f} А" if off_grid else f", з батареї було б ≈{load_amps:.0f} А"
+            )
         lines.append(line)
     if voltage is None:
         lines.append("⚠️ Автоматичний захист тимчасово не працює")

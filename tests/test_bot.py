@@ -279,10 +279,16 @@ class StatusMessageTest(unittest.TestCase):
         computed = bot.status_message(215.2, "on", 93.0, grid_power=1173.0)
         self.assertIn("🔌 Споживання з мережі: 1173 Вт (≈5 А)", computed)
 
-    def test_load_line_with_battery_current(self):
-        text = bot.status_message(230.0, "on", 80.0, load=1930.0, load_amps=38.3)
-        self.assertIn("🏠 Навантаження на резервний вихід інвертора: 1930 Вт (≈38 А)\n", text)
-        self.assertIn("1930 Вт\n", bot.status_message(230.0, "on", 80.0, load=1930.0))  # current unknown
+    def test_load_line_with_ac_and_battery_current(self):
+        text = bot.status_message(223.0, "on", 100.0, load=3405.0, load_amps=64.2)
+        self.assertIn(
+            "🏠 Навантаження на резервний вихід інвертора: 3405 Вт (≈15 А), з батареї було б ≈64 А\n", text
+        )
+        self.assertIn("3405 Вт (≈15 А)\n", bot.status_message(223.0, "on", 100.0, load=3405.0))  # DC unknown
+        outage = bot.status_message(0.0, "off", 80.0, load=1930.0, load_amps=38.3)
+        self.assertIn("1930 Вт (≈8 А), з батареї ≈38 А\n", outage)  # the inverter's own 230 V
+        cut_off = bot.status_message(240.0, "off", 80.0, load=1930.0, load_amps=38.3, relay="Break")
+        self.assertIn("1930 Вт (≈8 А), з батареї ≈38 А\n", cut_off)
 
     def test_cooldown_line_only_while_in_range(self):
         # Right after a dip the saved wait lags behind this reading.

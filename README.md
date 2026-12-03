@@ -205,8 +205,10 @@ the power drawn from the grid (`GRID_POWER_KEY`, default `TotalGridPower`: the h
 the battery's charging, with the grid current `GRID_CURRENT_KEY`, default `GridCurrentL1L2`,
 or else the power over the grid voltage; shown while grid is present),
 the load on the inverter's backup output (`BACKUP_LOAD_KEY`, default `UPSLoadPower`) with
-the battery current it would need on battery alone (load / `BatteryVoltage`, plus ~5%
-inverter losses; compare it with the inverter's "Max A Discharge" setting),
+its AC current (load / grid voltage on grid, / 230 V off grid; compare it with the
+inverter's passthrough limit) and the DC battery current it needs on battery alone
+(load / `BatteryVoltage`, plus ~5% inverter losses; "було б" while on grid; compare it
+with the inverter's "Max A Discharge" setting),
 whether the battery is charging or discharging and at what power (`BATTERY_POWER_KEY`,
 default `BatteryPower`, negative while charging), while charging roughly how long until 100%
 at the current rate (the missing Ah of Deye's `BATTERY_CAPACITY_KEY`, default
