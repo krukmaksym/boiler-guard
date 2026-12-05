@@ -1360,7 +1360,8 @@ class DeyeLimitTest(EntryTestCase):
 
     async def test_a_forced_login_is_logged(self):
         worker = self.worker()
-        worker.deye_post = mock.AsyncMock(return_value=(200, {"success": True, "accessToken": "t", "expiresIn": "60"}))
+        login = {"success": True, "accessToken": "t", "expiresIn": "60"}
+        worker.deye_post = mock.AsyncMock(return_value=(200, login))
         with mock.patch.object(entry.time, "time", return_value=1000):
             await worker.back_off_login("limit")
         with mock.patch.object(entry, "log") as logged:
