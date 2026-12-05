@@ -522,7 +522,7 @@ class Default(WorkerEntrypoint):
         # A held jump only exists while the wait does, so don't ask the Durable Object to
         # delete it on every run of a long low-voltage spell (it is almost never set).
         if await self.state_delete(ON_PENDING_KEY):
-            await self.state_delete(ON_SUSPECT_KEY)
+            await self.plug().delete_value(ON_SUSPECT_KEY)
 
     async def pending_state(self):
         """The saved wait with the held jump, if any, attached. The jump has its own key
@@ -538,11 +538,14 @@ class Default(WorkerEntrypoint):
         return pending._replace(suspect=suspect, suspect_at=suspect_at)
 
     async def save_suspect(self, tracked):
-        """Store the held jump, or clear it (see pending_state)."""
+        """Store the held jump, or clear it (see pending_state). The Durable Object
+        alone: no older version reads this key, so mirroring it to KV would only cost a
+        KV write per held jump."""
         if tracked.suspect:
-            await self.state_put(ON_SUSPECT_KEY, f"{float(tracked.suspect)}|{float(tracked.suspect_at)}")
+            value = f"{float(tracked.suspect)}|{float(tracked.suspect_at)}"
+            await self.plug().put_value(ON_SUSPECT_KEY, value, 0)
         else:
-            await self.state_delete(ON_SUSPECT_KEY)
+            await self.plug().delete_value(ON_SUSPECT_KEY)
 
     async def kv_put(self, key, value, ttl=None):
         if ttl:
@@ -1278,8 +1281,15 @@ class Default(WorkerEntrypoint):
                 if pending is None:
                     # A held jump can outlive its wait across a rollback, because main
                     # clears only the five-field wait: a new wait starts with none attached.
-                    await self.state_delete(ON_SUSPECT_KEY)
-                dropped = pending is not None and pending.suspect and not tracked.suspect
+                    await self.plug().delete_value(ON_SUSPECT_KEY)
+                # Dropped as a glitch (the uploads fell back), not confirmed: a confirmed
+                # jump moves `last` to it or past, and only needs the count rewritten.
+                dropped = (
+                    pending is not None
+                    and pending.suspect
+                    and not tracked.suspect
+                    and tracked.last < pending.suspect
+                )
                 if pending is None or tracked[:5] != pending[:5] or dropped:
                     value = "|".join(str(float(part)) for part in tracked[:5])
                     if pending is not None and tracked.first == pending.first and not dropped:

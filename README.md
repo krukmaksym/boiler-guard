@@ -56,8 +56,9 @@ Every minute:
      (about one upload interval), so when Deye skips uploads the wait gets longer
      instead of trusting minutes nobody saw. A gap longer than `MAX_DATA_AGE_SECONDS`
      starts the wait again, and an upload time that jumps far ahead of the last trusted
-     one is held until the next upload confirms it, so one glitched (or re-served old)
-     record can't move the wait.
+     one is held until the next upload confirms it (one stamped over 90 s ahead of the
+     Worker's clock never does), so glitched (or re-served old) records can't move the
+     wait.
 3. If the desired state is unchanged since the last run, stop. No Shelly call
    (except for 3 minutes after an admin's manual off, see
    [`/boiler`](#controlling-the-boiler-boiler-admin-only)).

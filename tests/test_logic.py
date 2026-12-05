@@ -280,6 +280,13 @@ class CooldownTest(unittest.TestCase):
         counted, left = logic.track_cooldown(adopted, NOW + 120, 300, 420, NOW + 120)
         self.assertEqual((counted.last, counted.counted, left), (NOW + 120, 60.0, 240))
 
+    def test_a_first_upload_further_ahead_than_max_gap_is_still_replaced(self):
+        """The real upload behind can be more than max_gap behind the glitch (a stamp up
+        to MAX_DATA_AGE_SECONDS ahead, data a minute old): it must still take over."""
+        first = logic.Pending(NOW + 450, NOW + 450, 0.0, NOW, NOW)
+        adopted = logic.track_cooldown(first, NOW - 60, 420, 480, NOW)[0]  # 510 s behind it
+        self.assertEqual(adopted, logic.Pending(NOW - 60, NOW - 60, 0.0, NOW, NOW))
+
     def test_a_restarted_first_upload_is_judged_against_this_count(self):
         """A restart keeps the original `arrived` but resets `counting`; an upload that
         is on time for this count is not a glitch just because the wait began earlier."""
@@ -342,6 +349,18 @@ class CooldownTest(unittest.TestCase):
         # from the trusted uploads, not from the glitch or an upload already counted.
         dropped, left = logic.track_cooldown(held, NOW + 180, 300, 420, NOW + 240)
         self.assertEqual((dropped.last, dropped.counted, dropped.suspect, left), (NOW + 180, 120.0, 0.0, 180))
+
+    def test_a_second_glitch_ahead_of_the_clock_does_not_confirm_the_first(self):
+        """Two glitched stamps in a row, each later than the last, look like a real
+        stream by upload times alone; the second is ahead of the Worker clock, so it is
+        held instead, and the real uploads falling back drop both."""
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW, NOW)  # last real upload: NOW + 60
+        held = logic.track_cooldown(pending, NOW + 360, 300, 480, NOW + 120)[0]
+        self.assertEqual((held.last, held.suspect), (NOW + 60, NOW + 360))
+        again = logic.track_cooldown(held, NOW + 460, 300, 480, NOW + 180)[0]  # 280 s ahead
+        self.assertEqual((again.last, again.counted, again.suspect), (NOW + 60, 60.0, NOW + 460))
+        real, left = logic.track_cooldown(again, NOW + 120, 300, 480, NOW + 240)
+        self.assertEqual((real.last, real.counted, real.suspect, left), (NOW + 120, 120.0, 0.0, 180))
 
     def test_a_glitch_and_an_already_counted_upload_never_finish_the_wait(self):
         """Deye can alternate a stamped-ahead record with an old one it has served before;
