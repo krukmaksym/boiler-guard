@@ -21,6 +21,14 @@ class ApiError(Exception):
     """An upstream API returned something we can't use. Never carries secrets."""
 
 
+class DeyeLimitError(ApiError):
+    """Deye refused for a rate or quota limit (HTTP 429 or a DEYE_LIMIT_CODES code)."""
+
+
+class DeyeLimitPause(DeyeLimitError):
+    """No Deye call was made: logins are paused after Deye refused one for a limit."""
+
+
 def deye_url(base, path, query=None):
     """Build a Deye URL, refusing any endpoint outside DEYE_READ_ONLY_PATHS
     and any host other than *.deyecloud.com (or a local mock over http)."""
@@ -51,7 +59,11 @@ def parse_deye_token(status, data):
     """Return (access_token, ttl_seconds) from a Deye /account/token response."""
     if status != 200 or not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
-        raise ApiError(f"Deye token request failed (HTTP {status}, msg={msg!r})")
+        error = DeyeLimitError if deye_limited(status, data) else ApiError
+        # msg is Deye's text and ends up in the logs: cut like the data path's.
+        raise error(
+            f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={str(msg)[:80]!r})"
+        )
     token = data.get("accessToken")
     if not isinstance(token, str) or not token:
         raise ApiError("Deye token response has no accessToken")
@@ -64,12 +76,33 @@ def parse_deye_token(status, data):
     return token, ttl
 
 
-def deye_login_backoff(status):
+# Deye's own server faults, which it reports as HTTP 200 with success: false
+# (3201001 "Service Currently Unavailable", 3501004 "remote rpc exception").
+DEYE_SERVER_ERROR_CODES = frozenset({"3201001", "3501004"})
+# Deye refusing for rate or quota limits (too many requests, client too frequent,
+# quota exceeded, the appId's daily limit).
+DEYE_LIMIT_CODES = frozenset({"1001001", "2101002", "2101045", "2101010"})
+
+
+def deye_code(data):
+    """Deye's response code as text ("1000000" is success), or None."""
+    code = data.get("code") if isinstance(data, dict) else None
+    return None if code is None else str(code)
+
+
+def deye_limited(status, data):
+    """True when Deye refused for a rate or quota limit."""
+    return status == 429 or deye_code(data) in DEYE_LIMIT_CODES
+
+
+def deye_login_backoff(status, data=None):
     """True when a failed Deye login should pause further logins. Deye answering and
     refusing (bad credentials, rate limit, odd response) risks an account lockout if
-    retried every minute; a 5xx is Deye's own outage and must not blind the guard for
-    the whole backoff once Deye is back."""
-    return not (isinstance(status, int) and 500 <= status <= 599)
+    retried every minute; a 5xx, or a server-fault code, is Deye's own outage and must
+    not blind the guard for the whole backoff once Deye is back."""
+    if isinstance(status, int) and 500 <= status <= 599:
+        return False
+    return deye_code(data) not in DEYE_SERVER_ERROR_CODES
 
 
 DEYE_NO_PERMISSION_CODE = "2101042"  # "auth no operation permission"
@@ -123,9 +156,11 @@ def battery_power(data, sn, now, key="BatteryPower", max_age_seconds=180):
 def reading_problem(data, sn, now, key="GridVoltageL1L2", max_age_seconds=180):
     """Why grid_voltage() gives None, as (code, log detail); None when it doesn't.
 
-    Codes: "api" (Deye said no), "missing" (inverter not in the response),
-    "offline" (Deye marks the inverter offline), "stale" (no fresh upload),
-    "no_value" (the voltage key is missing or not a number).
+    Codes: "api" (Deye said no), "limit" (Deye refused for a rate or quota limit;
+    entry.py adds "limit_pause" for logins paused after one),
+    "missing" (inverter not in the response), "offline" (Deye marks the inverter
+    offline), "stale" (no fresh upload), "no_time" (no upload time), "clock" (upload
+    time in the future), "no_value" (the voltage key is missing or not a number).
     """
     return device_readings(data, sn, now, key=key, max_age_seconds=max_age_seconds).problem
 
@@ -159,6 +194,7 @@ class Reading(NamedTuple):
     battery: float | None = None  # battery W, negative while charging
     relay: str | None = None  # grid relay text: "Pull-in" or "Break"
     problem: tuple | None = None
+    data_age: float | None = None  # seconds since the inverter's last upload, when Deye says
     battery_voltage: float | None = None  # V
     grid_power: float | None = None  # W drawn from the grid
     grid_current: float | None = None  # A on the grid input, as Deye measures it
@@ -183,7 +219,7 @@ def device_readings(
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
-    device, problem = _fresh_device(data, sn, now, max_age_seconds)
+    device, data_age, problem = _fresh_device(data, sn, now, max_age_seconds)
     voltage = _reading(device, key)
     if problem is None and voltage is None:
         problem = ("no_value", f"no {key} value")
@@ -194,6 +230,7 @@ def device_readings(
         battery=_reading(device, battery_key),
         relay=_text(device, relay_key),
         problem=problem,
+        data_age=data_age,
         battery_voltage=_reading(device, battery_voltage_key),
         grid_power=_reading(device, grid_power_key),
         grid_current=_reading(device, grid_current_key),
@@ -217,30 +254,33 @@ def battery_amps(load_watts, battery_volts=None):
 
 
 def _fresh_device(data, sn, now, max_age_seconds):
-    """(the inverter's entry, None) if the response is successful, online and fresh,
-    else (None, (code, detail)) saying why not."""
+    """(the inverter's entry, data age in seconds, None) if the response is successful,
+    online and fresh, else (None, age or None, (code, detail)) saying why not."""
     if not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
-        return None, ("api", f"Deye returned no data (msg={str(msg)[:80]!r})")
+        code = deye_code(data)
+        kind = "limit" if code in DEYE_LIMIT_CODES else "api"
+        return None, None, (kind, f"Deye returned no data (code={code}, msg={str(msg)[:80]!r})")
     device = next(
         (d for d in _dicts(data.get("deviceDataList")) if str(d.get("deviceSn")) == str(sn)),
         None,
     )
     if device is None:
-        return None, ("missing", "inverter not in Deye response")
+        return None, None, ("missing", "inverter not in Deye response")
     if device.get("deviceState") != 1:
-        return None, ("offline", f"inverter offline (deviceState={device.get('deviceState')!r})")
+        return None, None, ("offline", f"inverter offline (deviceState={device.get('deviceState')!r})")
 
     collected = device.get("collectionTime")
     if not isinstance(collected, (int, float)) or isinstance(collected, bool):
-        return None, ("stale", "no collectionTime")
+        return None, None, ("no_time", "no collectionTime")
     if collected > 1e12:  # milliseconds
         collected /= 1000
-    if now - collected > max_age_seconds:
-        return None, ("stale", f"last upload {(now - collected) / 60:.0f} min ago")
-    if collected - now > max_age_seconds:  # beyond clock skew: it would count as fresh for good
-        return None, ("stale", f"upload time {(collected - now) / 60:.0f} min in the future")
-    return device, None
+    age = now - collected
+    if age > max_age_seconds:
+        return None, age, ("stale", f"last upload {age / 60:.0f} min ago")
+    if -age > max_age_seconds:  # beyond clock skew: it would count as fresh for good
+        return None, None, ("clock", f"upload time {-age / 60:.0f} min in the future")
+    return device, age, None
 
 
 def _reading(device, key):
@@ -394,6 +434,69 @@ def cooldown_left(since, now, cooldown_seconds):
     if since is None:
         return float(cooldown_seconds)
     return min(max(cooldown_seconds - (now - since), 0.0), float(cooldown_seconds))
+
+
+# How much of the time between two in-range uploads the cooldown counts: about one upload
+# interval (~70 s, measured 2026-12-05) with some slack. A longer gap went partly unseen
+# (on 2026-12-05 Deye once skipped ~4 minutes of uploads while running late), so only
+# this much of it counts and the wait gets longer instead of trusting minutes nobody saw.
+COOLDOWN_COUNTED_STEP_SECONDS = 90
+
+
+class Pending(NamedTuple):
+    """The cooldown's saved wait (see parse_pending and track_cooldown)."""
+
+    first: float  # upload time of the first in-range reading of this count
+    last: float  # upload time of the latest one (-inf: none yet)
+    counted: float  # seconds of the uploads the wait has counted
+    arrived: float  # Worker clock: when the first in-range reading arrived (outage length)
+    counting: float  # Worker clock: when this count began ("stable for")
+
+
+def parse_pending(text):
+    """(first, last, counted, arrived, counting) for the cooldown, saved as
+    "first|last|counted|arrived|counting": the first and latest in-range upload times,
+    the seconds of them the wait has counted, and on the Worker's clock when the first
+    in-range reading arrived (for the outage's length) and when this count began (for
+    how long the voltage was seen stable). None when missing or garbage. A plain time,
+    as main saves the wait, is only an arrival: the count starts at the next upload."""
+    parts = str(text).split("|") if text else []
+    if not 1 <= len(parts) <= 5:
+        return None
+    values = [parse_time(part) for part in parts]
+    if any(value is None for value in values):
+        return None
+    if len(values) == 1:
+        return Pending(values[0], -math.inf, 0.0, values[0], values[0])  # -inf: any upload restarts
+    first, last = values[0], values[1]
+    counted = values[2] if len(values) >= 3 else last - first
+    arrived = values[3] if len(values) >= 4 else first
+    counting = values[4] if len(values) == 5 else arrived
+    return Pending(first, last, counted, arrived, counting)
+
+
+def track_cooldown(
+    pending, seen, cooldown_seconds, max_gap, arrived=None, step=COOLDOWN_COUNTED_STEP_SECONDS
+):
+    """The cooldown after a switch-off, run on the inverter's upload times: the boiler
+    may switch back on once in-range uploads add up to cooldown_seconds, each gap
+    between two of them counting at most `step` seconds. A gap over max_gap (data that
+    old isn't trusted at all) starts the count again. pending: parse_pending()'s value
+    or None; seen: this in-range reading's upload time; arrived: now on the Worker's
+    clock. The first arrival is kept (a long gap doesn't change when the grid came
+    back); a restart records its own. Returns (pending to save, seconds left)."""
+    now = seen if arrived is None else arrived
+    if pending is None:
+        tracked = Pending(seen, seen, 0.0, now, now)
+    elif seen - pending.last > max_gap:
+        tracked = Pending(seen, seen, 0.0, pending.arrived, now)  # not seen for too long: count again
+    elif seen <= pending.last:
+        tracked = pending  # the same upload again, or an older one: nothing new seen
+    else:
+        counted = pending.counted + min(seen - pending.last, step)
+        tracked = pending._replace(last=seen, counted=counted)
+    left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
+    return tracked, left
 
 
 def plug_state(data, channel=0):

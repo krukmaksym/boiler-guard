@@ -14,7 +14,13 @@ Every minute:
 
 1. Poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`.
    - If Deye is unreachable, the inverter is offline, or the reading is older
-     than `MAX_DATA_AGE_SECONDS`, do nothing. The plug keeps its current state.
+     than `MAX_DATA_AGE_SECONDS` (420 s: the logger normally uploads about every 70 s,
+     but Deye Cloud has served readings 4–5 minutes old for hours), do nothing. The plug
+     keeps its current state.
+   - If Deye refuses for a rate or quota limit (HTTP 429, or codes `1001001`, `2101002`,
+     `2101045`, `2101010`), data calls pause for 2 minutes, then 4 after another refusal
+     in a row; any other answer from Deye resets that count. The cap stays under the 5-minute
+     "no data" alert and `BLIND_OFF_SECONDS`.
    - Fail-safe: once that has lasted `BLIND_OFF_SECONDS` (900 s; `0` turns this off),
      a boiler that is on is switched off, since the grid may have gone together with the
      data. It switches back on by the usual path: a reading in range, then the cooldown.
@@ -22,13 +28,13 @@ Every minute:
    - Only the grid key is used: `LoadVoltage*`/`ACVoltage*` are the inverter's own
      output and stay at ~230 V on battery.
 2. Compute the desired plug state with hysteresis on both sides:
-   - `ON_VOLTAGE` (205 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
-     `OFF_VOLTAGE` should be larger than the drop the boiler's own ~1.7 kW causes on a
+   - `ON_VOLTAGE` (210 V) to `HIGH_ON_VOLTAGE` (255 V) → on. The gap down to
+     `OFF_VOLTAGE` should be larger than the drop the boiler's own up to 1.8 kW causes on a
      weak grid (11–13 V here); smaller, and the boiler can pull the voltage under
      `OFF_VOLTAGE` right after switching on. The 10 V gap here is a deliberate
-     trade-off (see `wrangler.toml`): on a 205–208 V grid the boiler may switch off
-     again, and the cooldown keeps such retries 10+ minutes apart.
-   - `< OFF_VOLTAGE` (195 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
+     trade-off (see `wrangler.toml`): on a 210–213 V grid the boiler may switch off
+     again, and the cooldown keeps such retries 5+ minutes apart.
+   - `< OFF_VOLTAGE` (200 V) or `> HIGH_OFF_VOLTAGE` (265 V) → off. Grid can be present
      while the inverter has opened its grid relay because the voltage is out of its
      range and runs the house from the battery. Set `HIGH_OFF_VOLTAGE` to the
      inverter's "Grid V High (Normal)" and `HIGH_ON_VOLTAGE` to "Grid V High
@@ -41,9 +47,13 @@ Every minute:
      inverter has disconnected itself from the grid (`Pull-in` while connected). Without
      that key, or with any other value, the voltage limits above stand in for it.
    - after any switch-off, the boiler switches back on only once the voltage has
-     stayed in the "on" range for `VOLTAGE_COOLDOWN_SECONDS` (600 s); any dip restarts
+     stayed in the "on" range for `VOLTAGE_COOLDOWN_SECONDS` (300 s); any dip restarts
      the wait. This covers outages too, since a short outage and reconnect flaps the
-     boiler the same way.
+     boiler the same way. The wait adds up the time the inverter's in-range uploads
+     cover, not the Worker's clock: each gap between two uploads counts at most 90 s
+     (about one upload interval), so when Deye skips uploads the wait gets longer
+     instead of trusting minutes nobody saw. A gap longer than `MAX_DATA_AGE_SECONDS`
+     starts the wait again.
 3. If the desired state is unchanged since the last run, stop. No Shelly call
    (except for 3 minutes after an admin's manual off, see
    [`/boiler`](#controlling-the-boiler-boiler-admin-only)).
@@ -78,16 +88,20 @@ the Worker's memory, and notification state is neither read nor overwritten.
   desired state or the admin's hold is read back: if the store loses values, the run
   fails with the usual error alert (and a ⛔ press says the hold wasn't saved) instead
   of the cooldown and the hold silently not working.
-  KV (`STATE`) holds only the derived Deye token, a login back-off flag, notification
-  dedup state and Telegram bookkeeping (update offset, webhook replay guard,
-  cooldowns).
+  KV (`STATE`) holds only the derived Deye token, the Deye login and rate-limit
+  back-offs, notification dedup state and Telegram bookkeeping (update offset, webhook
+  replay guard, cooldowns).
 - The only HTTP surface is the optional Telegram webhook (see below). Without
   `TELEGRAM_WEBHOOK_SECRET` every request gets a 404; preview URLs are off.
 - The Shelly auth key is sent in a POST body (never a URL) and only to `*.shelly.cloud`.
   Ideally use a Shelly account that holds only this plug: the key can't be scoped.
 - Outbound requests time out after 15 s and never follow redirects.
 - A failed Deye login backs off for 15 minutes (no account lockout from retry loops),
-  and so does a fresh token that Deye refuses right away.
+  and so does a fresh token that Deye refuses right away. A login Deye refuses for a
+  rate or quota limit waits 4 minutes instead, under the "no data" alert and the
+  fail-safe, and the alerts name the limit. Deye's own outages don't pause logins:
+  HTTP 5xx and its server-fault codes `3201001`/`3501004` (sent as HTTP 200) are retried
+  on the next run, so a Deye hiccup at token refresh doesn't blind the guard for 15 minutes.
 - Secrets are never logged. `.prod.vars`, `.dev.vars` and `.wrangler/` are git-ignored,
   and a pre-commit hook refuses commits containing secret files or real secret values.
 - wrangler is pinned in `package-lock.json` and installed only by `npm ci`; scripts
@@ -119,6 +133,10 @@ npx --no-install wrangler kv namespace create STATE     # put the id in wrangler
 scripts/deploy.sh .prod.vars                            # code + secrets as one version
 npx --no-install wrangler tail boiler-guard             # watch the minute-by-minute logs
 ```
+
+Each run's log line includes the reading's age (`data 75s old`), so the Workers
+Observability logs show how late Deye's data runs: the record to set
+`MAX_DATA_AGE_SECONDS` from.
 
 To change only secrets later: `scripts/upload-secrets.sh .prod.vars` (also seeds
 `BEARER_TOKEN` into KV if set).
@@ -173,7 +191,8 @@ The Worker can message a Telegram chat (texts are in Ukrainian) when:
 - the inverter disconnects itself from the grid (`GridRelayStatus` = `Break`) while grid
   is present, and when it has reconnected and the boiler is back on after the cooldown;
 - Deye has given no trustworthy data for 5 minutes (protection paused), with the likely
-  cause (Deye unreachable, inverter offline, stale upload, ...) and how soon the boiler
+  cause (Deye unreachable, an API rate or quota limit, inverter offline, stale upload with
+  how old the last data is, no upload time or one in the future, ...) and how soon the boiler
   will be switched off as a precaution; when it is (after `BLIND_OFF_SECONDS`); and on
   recovery with how long the gap lasted. Every such run also logs the exact cause, e.g.
   `no trustworthy grid reading (last upload 4 min ago)`;
@@ -221,6 +240,7 @@ a whole percent: the inverter's "Shutdown" charge; on grid Deye stops at its hig
 "Low Batt", so no estimate is shown there) and whether protection is active. When grid is present but its voltage is out of
 range, or the inverter has disconnected itself from the grid, it says so, and
 during the voltage cooldown it says roughly when the boiler will switch back on.
+Without fresh Deye data it says why, with the same causes as the alerts.
 It also says for how long things have been as they are: the grid present or absent,
 the battery charging or discharging, and the boiler switched on, with how long it has
 actually heated water since (the plug's energy counter divided by its heating power:
@@ -426,8 +446,10 @@ python3 -m unittest discover -s tests -v
 
 - Cloud-dependent: if your internet goes down together with the grid, the Worker
   can't reach Shelly.
-- Switching isn't instant: Deye uploads about once a minute and the Worker runs once a
-  minute, so a grid change can take a couple of minutes to act on.
+- Switching isn't instant: the logger uploads about every 70 s and the Worker runs once a
+  minute, so a grid change usually takes 1–3 minutes to act on. When Deye Cloud serves
+  delayed data (4–5 minutes old on 2026-12-05) it takes longer, and readings up to
+  `MAX_DATA_AGE_SECONDS` (7 minutes) old are still used.
 
 ## License
 

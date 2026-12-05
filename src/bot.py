@@ -330,6 +330,7 @@ def status_message(
     grid_current=None,
     empty_seconds=None,
     empty_percent=None,
+    no_data_reason=None,
 ):
     """wait_seconds: how long the voltage must still stay in range before the boiler
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
@@ -345,7 +346,7 @@ def status_message(
     Deye's measured grid current (A), shown with it.
     full_seconds: time until the battery is full at its charging power; empty_seconds:
     until it falls to empty_percent (the inverter's shutdown charge) at its discharging
-    power."""
+    power. no_data_reason: why Deye gave no voltage, shown when there is none."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
@@ -354,7 +355,8 @@ def status_message(
     high_off = high_off if high_off is not None else float("inf")
     condition = logic.grid_condition(voltage, off_below, high_off)
     if condition is None:
-        lines.append("❔ Немає свіжих даних від інвертора Deye")
+        reason = f": {no_data_reason}" if voltage is None and no_data_reason else ""
+        lines.append(f"❔ Немає свіжих даних від інвертора Deye{reason}")
     elif condition == "lost":
         lines.append(f"⚡️ Світла немає{grid_for} (мережа {voltage:.0f} В)")
     elif condition == "low":

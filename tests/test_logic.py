@@ -1,4 +1,5 @@
 import copy
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -71,9 +72,13 @@ class GridVoltageTest(unittest.TestCase):
         self.assertIsNone(logic.reading_problem(deye(), SN, NOW))
         self.assertEqual(code(None), "api")
         self.assertEqual(code({"success": False, "msg": "x"}), "api")
+        for limit in ("1001001", "2101002", "2101045", "2101010", 2101045):
+            self.assertEqual(code({"success": False, "code": limit, "msg": "x"}), "limit")
+        self.assertEqual(code({"success": False, "code": "3201001", "msg": "x"}), "api")
         self.assertEqual(code(deye(sn="other")), "missing")
         self.assertEqual(code(deye(state=2)), "offline")
-        self.assertEqual(code(deye(collected=None)), "stale")
+        self.assertEqual(code(deye(collected=None)), "no_time")
+        self.assertEqual(code(deye(collected=NOW + 3600)), "clock")
         stale = logic.reading_problem(deye(collected=NOW - 1800), SN, NOW)
         self.assertEqual(stale, ("stale", "last upload 30 min ago"))
         self.assertEqual(code(deye(voltage="n/a")), "no_value")
@@ -231,6 +236,48 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(logic.cooldown_left(NOW - 900, NOW, 600), 0)
         self.assertEqual(logic.cooldown_left(NOW + 999, NOW, 600), 600)  # clock skew: capped
         self.assertEqual(logic.cooldown_left(None, NOW, 0), 0)
+
+    def test_parse_pending(self):
+        parse = logic.parse_pending
+        self.assertEqual(parse("100.5|160|45|130|140"), (100.5, 160.0, 45.0, 130.0, 140.0))
+        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0))
+        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0))
+        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5|6"):
+            self.assertIsNone(parse(bad))
+
+    def test_a_wait_saved_by_main_keeps_its_arrival_and_counts_from_the_next_upload(self):
+        pending = logic.parse_pending("100")  # main's plain Worker-clock start
+        self.assertEqual(pending[3], 100.0)
+        # An upload from before that time (data running late) starts the count, not a stall.
+        self.assertEqual(logic.track_cooldown(pending, 40, 300, 420, 130), ((40, 40, 0.0, 100.0, 130), 300))
+        self.assertEqual(logic.track_cooldown(pending, -math.inf, 300, 420)[1], 300)  # /status, no reading
+
+    def test_track_cooldown_counts_the_time_uploads_cover(self):
+        track = logic.track_cooldown
+        self.assertEqual(track(None, NOW - 70, 300, 420, NOW), ((NOW - 70, NOW - 70, 0.0, NOW, NOW), 300))
+        moved = track(logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9), NOW + 130, 300, 420, NOW + 999)
+        self.assertEqual(moved, ((NOW, NOW + 130, 130.0, NOW + 9, NOW + 9), 170))  # arrival kept
+        self.assertEqual(track(logic.Pending(NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
+        self.assertEqual(track(None, NOW, 0, 420)[1], 0)
+
+    def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
+        track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
+        # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. Only `step` counts.
+        skipped = ((NOW, NOW + 300, 60.0 + step, NOW + 9, NOW + 9), 150)
+        self.assertEqual(track(pending, NOW + 300, 300, 420), skipped)
+        # Longer than MAX_DATA_AGE_SECONDS without an upload: the count starts again. The
+        # grid didn't go away, so the arrival stays; "stable for" counts from the restart.
+        late = NOW + 481
+        self.assertEqual(
+            track(pending, late, 300, 420, late + 70), ((late, late, 0.0, NOW + 9, late + 70), 300)
+        )
+        self.assertEqual(track(pending, NOW + 480, 300, 420)[0][0], NOW)  # just within
+
+    def test_the_same_or_an_older_upload_adds_nothing(self):
+        pending = logic.Pending(NOW, NOW + 120, 120.0, NOW, NOW)
+        for seen in (NOW + 120, NOW + 30):
+            self.assertEqual(logic.track_cooldown(pending, seen, 300, 420), (pending, 180))
 
     def test_parse_time(self):
         self.assertEqual(logic.parse_time("1800000000.5"), 1800000000.5)
@@ -434,6 +481,11 @@ class DeyeTokenTest(unittest.TestCase):
         with self.assertRaises(logic.ApiError):
             logic.parse_deye_token(200, {"success": False, "msg": "bad password"})
 
+    def test_failure_cuts_deyes_message(self):  # it goes to the logs
+        with self.assertRaises(logic.ApiError) as caught:
+            logic.parse_deye_token(200, {"success": False, "msg": "x" * 5000})
+        self.assertLess(len(str(caught.exception)), 200)
+
     def test_login_backoff(self):
         self.assertTrue(logic.deye_login_backoff(200))  # Deye refused: bad credentials
         self.assertTrue(logic.deye_login_backoff(401))
@@ -441,6 +493,14 @@ class DeyeTokenTest(unittest.TestCase):
         self.assertTrue(logic.deye_login_backoff(302))  # redirects aren't followed
         self.assertFalse(logic.deye_login_backoff(500))  # Deye's own outage: retry next run
         self.assertFalse(logic.deye_login_backoff(503))
+
+    def test_deye_server_fault_codes_do_not_back_off(self):
+        # Deye reports its own outages as HTTP 200 with a code: retry next run, as for a 5xx.
+        for code in ("3201001", "3501004"):
+            self.assertFalse(logic.deye_login_backoff(200, {"success": False, "code": code}))
+        for code in ("2101019", "2101045", "1001001", 2101025):  # refusals, limits: pause
+            self.assertTrue(logic.deye_login_backoff(200, {"success": False, "code": code}))
+        self.assertTrue(logic.deye_login_backoff(200, None))
 
     def test_auth_error_detection(self):
         self.assertTrue(logic.is_deye_auth_error(401, None))
@@ -553,6 +613,7 @@ class DeviceReadingsTest(unittest.TestCase):
             -1200.0,
             "Pull-in",
             None,
+            data_age=60,
             battery_voltage=56.39,
             grid_power=1840.0,
             grid_current=8.12,

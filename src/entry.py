@@ -20,6 +20,7 @@ all once that time has passed: no cron work, 404 to every request.
 
 import asyncio
 import json
+import math
 import time
 from urllib.parse import urlencode, urlparse
 
@@ -46,6 +47,12 @@ REQUIRED_SECRETS = (
 TOKEN_KEY = "deye:token"  # noqa: S105
 TOKEN_BACKOFF_KEY = "deye:token_backoff"  # noqa: S105
 TOKEN_BACKOFF_SECONDS = 900  # don't hammer Deye's login (account lockout) on bad credentials
+# A login refused for a limit waits as long as the longest data-call limit pause: under
+# the 5-minute "no data" alert and BLIND_OFF_SECONDS, so a limit alone never switches off.
+LOGIN_LIMIT_BACKOFF_SECONDS = 240
+LIMIT_BACKOFF_KEY = "deye:limit_backoff"  # "<count>|<until>" after Deye refused data for a limit
+LIMIT_BACKOFF_SECONDS = (120, 240)  # skip data calls this long, by consecutive refusals
+LIMIT_BACKOFF_TTL_SECONDS = 600  # how long the count lasts after `until`, so repeated refusals wait longer
 # This isolate's memory of the Deye token and the login backoff, used when KV can't be
 # read or written, so a KV outage neither blinds the guard nor lets it log in every
 # minute. Best effort: an isolate may be replaced at any time.
@@ -53,7 +60,7 @@ MEMO = {}
 DESIRED_KEY = "state:desired"
 HELD_ON = logic.HELD_ON  # saved values of DESIRED_KEY besides "on"/"off": see logic.plan
 COOLDOWN_OFF = logic.COOLDOWN_OFF
-ON_PENDING_KEY = "state:on_pending"  # when the voltage came back in range (COOLDOWN_OFF only)
+ON_PENDING_KEY = "state:on_pending"  # "first|last" in-range upload times while waiting (COOLDOWN_OFF only)
 MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = automatic
 # Set for a few minutes after the admin presses ⛔: the cron then checks the plug really
 # stayed off (a switch-on racing the press, or reading a not-yet-visible mode from KV,
@@ -122,7 +129,7 @@ READ_BACK_KEYS = frozenset({DESIRED_KEY, MODE_KEY})
 # For /status durations: since when the grid, the battery and the boiler have been in
 # their current state (logic.track). Display only, so it's not mirrored to KV.
 TIMELINE_KEY = "state:timeline"
-BOILER_WATTS = "1670"  # heating power at 230 V, when Shelly isn't reporting it right now
+BOILER_WATTS = "1800"  # heating power at 230 V (rated), when Shelly isn't reporting it right now
 BATTERY_EMPTY_PERCENT = "10"  # the inverter's "Shutdown" charge, when BATTERY_EMPTY_PERCENT is unset
 
 
@@ -536,8 +543,10 @@ class Default(WorkerEntrypoint):
                 cached = MEMO.get("token")
             if cached:
                 return cached
-        if await self.login_backed_off():
-            raise logic.ApiError("Deye login failed recently; backing off")
+        backed_off = await self.login_backed_off()
+        if backed_off:
+            error = logic.DeyeLimitPause if backed_off == "limit" else logic.ApiError
+            raise error("Deye login failed recently; backing off")
         status, data = await self.deye_post(
             "/v1.0/account/token",
             {
@@ -549,9 +558,9 @@ class Default(WorkerEntrypoint):
         )
         try:
             token, ttl = logic.parse_deye_token(status, data)
-        except logic.ApiError:
-            if logic.deye_login_backoff(status):
-                await self.back_off_login()
+        except logic.ApiError as exc:
+            if logic.deye_login_backoff(status, data):
+                await self.back_off_login("limit" if isinstance(exc, logic.DeyeLimitError) else "1")
             raise
         MEMO["token"] = token
         try:
@@ -562,19 +571,24 @@ class Default(WorkerEntrypoint):
         return token
 
     async def login_backed_off(self):
+        """The pause's kind ("limit" or "1") while logins are paused, else None."""
         if time.time() < MEMO.get("backoff_until", 0):
-            return True
+            return MEMO.get("backoff_kind", "1")
         try:
-            return bool(await self.kv_get(TOKEN_BACKOFF_KEY))
+            return await self.kv_get(TOKEN_BACKOFF_KEY) or None
         except Exception as exc:
             log(f"Deye login backoff unreadable in KV: {type(exc).__name__}")
-            return False
+            return None
 
-    async def back_off_login(self):
-        """No Deye login for TOKEN_BACKOFF_SECONDS (remembered in memory too, for when KV is down)."""
-        MEMO["backoff_until"] = time.time() + TOKEN_BACKOFF_SECONDS
+    async def back_off_login(self, kind="1"):
+        """No Deye login for TOKEN_BACKOFF_SECONDS, or LOGIN_LIMIT_BACKOFF_SECONDS after a
+        limit (remembered in memory too, for when KV is down). kind: "limit" when Deye
+        refused for a limit, so alerts can say so."""
+        wait = LOGIN_LIMIT_BACKOFF_SECONDS if kind == "limit" else TOKEN_BACKOFF_SECONDS
+        MEMO["backoff_until"] = time.time() + wait
+        MEMO["backoff_kind"] = kind
         try:
-            await self.kv_put(TOKEN_BACKOFF_KEY, "1", TOKEN_BACKOFF_SECONDS)
+            await self.kv_put(TOKEN_BACKOFF_KEY, kind, wait)
         except Exception as exc:
             log(f"Deye login backoff not saved to KV: {type(exc).__name__}")
 
@@ -583,6 +597,9 @@ class Default(WorkerEntrypoint):
         for refresh in (False, True):
             token = await self.deye_token(secrets, refresh=refresh)
             status, data = await self.deye_post("/v1.0/device/latest", payload, token=token)
+            if logic.deye_limited(status, data):  # before the auth check, which guesses from msg
+                code = logic.deye_code(data)
+                raise logic.DeyeLimitError(f"Deye /device/latest refused: HTTP {status}, code={code}")
             if not logic.is_deye_auth_error(status, data):
                 return data
         # Even a brand-new token was refused: another login won't help, and one every
@@ -591,16 +608,78 @@ class Default(WorkerEntrypoint):
         return data
 
     async def deye_reading(self, secrets):
+        """A logic.Reading from one Deye call (fetch_reading), or without any call while
+        a limit backoff lasts (problem "limit"); see fetch_reading for its fields."""
+        backoff = await self.limit_backoff()
+        if backoff and backoff[1] - time.time() > 5:  # a cron run may start a little early
+            return logic.Reading(problem=("limit", "backing off after a Deye limit"))
+        reading = await self.fetch_reading(secrets)
+        kind = reading.problem[0] if reading.problem else None
+        if kind == "limit":
+            # Every call that got here saw no pause, so each refusal counts once: runs
+            # racing past the same pause both write the same next count.
+            await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
+        elif backoff and kind not in ("unreachable", "limit_pause"):  # Deye answered otherwise: clear it
+            await self.set_limit_backoff(0)
+        return reading
+
+    async def limit_backoff(self):
+        """(consecutive limit refusals, skip data calls until) or None: the later of this
+        isolate's memory and KV, since either can miss a fresh one (a failed write, or
+        KV still serving a cached "not found")."""
+        saved = [MEMO.get("limit_backoff")]
+        try:
+            value = await self.kv_get(LIMIT_BACKOFF_KEY)
+            saved.append(value.split("|") if value else None)
+        except Exception as exc:
+            log(f"Deye limit backoff unreadable in KV: {type(exc).__name__}")
+        found = []
+        for item in saved:
+            try:
+                found.append((int(item[0]), float(item[1])))
+            except (TypeError, ValueError, IndexError):
+                pass
+        # Memory has no TTL: drop what KV has expired by now (both run from `until`).
+        now = time.time()
+        found = [b for b in found if now < b[1] + LIMIT_BACKOFF_TTL_SECONDS]
+        return max(found, key=lambda b: (b[1], b[0])) if found else None
+
+    async def set_limit_backoff(self, count):
+        """Skip data calls after `count` refusals in a row (0: clear). Deye asks for a
+        backoff on limits. The cap must stay under notify.BLIND_AFTER_SECONDS (300 s) and
+        BLIND_OFF_SECONDS (900 s), so a recovered Deye is seen before either fires."""
+        if not count:
+            MEMO.pop("limit_backoff", None)
+            try:
+                await self.env.STATE.delete(LIMIT_BACKOFF_KEY)
+            except Exception as exc:
+                log(f"Deye limit backoff not cleared in KV: {type(exc).__name__}")
+            return
+        wait = LIMIT_BACKOFF_SECONDS[min(count, len(LIMIT_BACKOFF_SECONDS)) - 1]
+        value = f"{count}|{time.time() + wait}"
+        MEMO["limit_backoff"] = value.split("|")
+        log(f"Deye limit: no data calls for {wait} s")
+        try:
+            await self.kv_put(LIMIT_BACKOFF_KEY, value, wait + LIMIT_BACKOFF_TTL_SECONDS)
+        except Exception as exc:
+            log(f"Deye limit backoff not saved to KV: {type(exc).__name__}")
+
+    async def fetch_reading(self, secrets):
         """A logic.Reading from one Deye call. Its voltage is None when Deye is
         unavailable for any reason, and its problem is then (code, log detail)."""
         try:
             data = await self.deye_latest(secrets)
+        except logic.DeyeLimitPause as exc:  # no Deye call: neither counted nor clearing the count
+            return logic.Reading(problem=("limit_pause", type(exc).__name__))
+        except logic.DeyeLimitError as exc:
+            log(f"Deye limit: {error_summary(exc)[1]}")
+            return logic.Reading(problem=("limit", type(exc).__name__))
         except Exception as exc:  # network errors, bad token response, ...
             # Only our own messages: a runtime error's text may hold a URL (see error_summary).
             log(f"Deye unavailable: {error_summary(exc)[1]}")
             return logic.Reading(problem=("unreachable", type(exc).__name__))
         now = time.time()
-        max_age = self.whole("MAX_DATA_AGE_SECONDS", "480", " of seconds")
+        max_age = self.max_data_age()
         sn = secrets["INVERTER_SN"]
         key = self.var("GRID_VOLTAGE_KEY", "GridVoltageL1L2")
         load_key = self.var("BACKUP_LOAD_KEY", "UPSLoadPower")
@@ -835,8 +914,11 @@ class Default(WorkerEntrypoint):
         if "plug" in run:
             await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
         plug, power, energy = await self.poll_plug()
+        problem = run.get("problem")
         return {
             "voltage": run.get("voltage"),
+            # Why there's no voltage, as the blind alert names it (None: unknown or not needed).
+            "no_data_reason": notify.BLIND_REASONS.get(problem[0]) if problem else None,
             "plug": plug,
             "soc": run.get("soc"),
             "battery": run.get("battery"),
@@ -870,23 +952,36 @@ class Default(WorkerEntrypoint):
             "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),
             "power": power,
-            "wait_seconds": await self.cooldown_remaining(),
+            "wait_seconds": await self.cooldown_remaining(run),
             **self.reply_limits(with_off=True),
             "durations": await self.durations(run, plug, power, energy),
         }
 
-    async def cooldown_remaining(self):
+    def max_data_age(self):
+        """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""
+        return self.whole("MAX_DATA_AGE_SECONDS", "420", " of seconds")
+
+    async def cooldown_remaining(self, run=None):
         """Seconds until a voltage switch-off may end (the voltage is back in range and
-        has to stay there), or None when the boiler isn't waiting for that."""
+        has to stay there), or None when the boiler isn't waiting for that. run: this
+        invocation's reading. It counts as check() would count it: a fresh one in range
+        adds to the wait, a fresh one out of range ends it (None), and without a fresh
+        one the uploads seen so far are all there is to go on."""
         if (await self.saved_desired())[0] != COOLDOWN_OFF:
             return None
-        since = logic.parse_time(await self.state_get(ON_PENDING_KEY))
-        if since is None:
+        pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+        if pending is None:
             return None
+        run = run or {}
+        fresh = run.get("voltage") is not None and run.get("data_age") is not None
+        if fresh and run.get("desired") != logic.ON:
+            return None  # the next run clears the wait
         try:
-            return logic.cooldown_left(since, time.time(), self.cooldown_seconds())
+            cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
+        seen = time.time() - run["data_age"] if fresh and run["data_age"] >= 0 else pending.last
+        return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
         """Apply only the latest valid button press from an admin; tell non-admins and
@@ -1090,7 +1185,10 @@ class Default(WorkerEntrypoint):
         disconnected = relay_state is True
         after_gap = "blind_since" in state  # the previous run(s) had no trustworthy reading
         now = time.time()
-        outbox.append(notify.on_voltage(state, voltage, now, problem and problem[0], blind_off))
+        reason = problem and problem[0]
+        # Logged with every trusted reading: the record MAX_DATA_AGE_SECONDS is set from.
+        age_text = f", data {reading.data_age:.0f}s old" if reading.data_age is not None else ""
+        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
             due = bool(blind_off) and blind_for >= blind_off
@@ -1114,18 +1212,40 @@ class Default(WorkerEntrypoint):
         # The hold only matters when a switch-on is in question; an ordinary run skips the read.
         held = desired == logic.ON and saved != logic.ON and await self.held_off()
         back_since, wait_left = None, 0.0  # when the voltage came back in range after a switch-off
+        stable_since = None  # when the current count began (a restart after a long gap moves it)
+        pending = tracked = None
         if desired == logic.ON and saved == COOLDOWN_OFF:
             now = time.time()
-            back_since = logic.parse_time(await self.state_get(ON_PENDING_KEY))
-            wait_left = logic.cooldown_left(back_since, now, cooldown)
+            # The wait adds up the time Deye's uploads cover, not this clock's: late or
+            # missing data never stands in for minutes nobody saw (see track_cooldown).
+            pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+            seen = now - reading.data_age if reading.data_age is not None else now
+            if reading.data_age is not None and reading.data_age < 0:
+                # An upload time ahead of this clock: counted as nothing new, so it can't push
+                # `last` ahead of the real uploads that follow.
+                seen = pending.last if pending else now
+            tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
+            back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
-            if back_since is None:
-                await self.state_put(ON_PENDING_KEY, str(now))
+            if tracked != pending:  # a new upload: about one write a minute while waiting
+                value = "|".join(str(float(part)) for part in tracked)
+                if pending is None or tracked.first != pending.first:
+                    await self.state_put(ON_PENDING_KEY, value)
+                else:  # only the count moved on: the Durable Object alone, no KV write each minute
+                    await self.plug().put_value(ON_PENDING_KEY, value, 0)
+            gap = tracked.last - pending.last if pending else 0
+            if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
-            log(f"grid {voltage:.1f}V back in range; switching on after {cooldown}s of stable voltage")
+            elif pending.last == -math.inf:
+                log("wait saved by an older version: counting from this upload")
+            elif tracked.first != pending.first:
+                log(f"no in-range upload for {gap:.0f}s; the wait starts again")
+            elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:
+                log(f"{gap:.0f}s between uploads; {logic.COOLDOWN_COUNTED_STEP_SECONDS}s of it counts")
+            log(f"grid {voltage:.1f}V{age_text} back in range; switching on after {cooldown}s of it")
             await self.enforce_hold(secrets, channel, run)
             return
         if desired == logic.OFF and saved == COOLDOWN_OFF:
@@ -1134,7 +1254,7 @@ class Default(WorkerEntrypoint):
         elif desired == logic.OFF and saved == logic.OFF:
             await self.state_put(DESIRED_KEY, COOLDOWN_OFF)  # switched off before the cooldown existed
         if step.action == logic.KEEP:
-            log(f"grid {voltage:.1f}V, relay={relay!r}, desired={desired}; no change")
+            log(f"grid {voltage:.1f}V, relay={relay!r}, desired={desired}{age_text}; no change")
             await self.enforce_hold(secrets, channel, run)
             return
 
@@ -1161,7 +1281,7 @@ class Default(WorkerEntrypoint):
         if actual != target:
             await self.shelly("/device/relay/control", secrets, channel=channel, turn=target)
             run["plug"] = target
-            log(f"grid {voltage:.1f}V, relay={relay!r}: switched plug {actual} -> {target}")
+            log(f"grid {voltage:.1f}V, relay={relay!r}{age_text}: switched plug {actual} -> {target}")
         else:
             log(f"grid {voltage:.1f}V: plug already {actual}" + (" (held off by admin)" if held else ""))
         await self.track_boiler(target, plug_data, channel, switched=actual != target)
@@ -1186,6 +1306,7 @@ class Default(WorkerEntrypoint):
                 actual != target,
                 held=held,
                 back_since=back_since,
+                stable_since=stable_since,
                 disconnected=relay_state,
             )
         )
