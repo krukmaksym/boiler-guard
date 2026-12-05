@@ -1386,10 +1386,14 @@ class DeyeLimitTest(EntryTestCase):
             uploaded = clock[0] - (1000 if at < stale_until else 30)
             return {
                 "success": True,
-                "deviceDataList": [{
-                    "deviceSn": SECRETS["INVERTER_SN"], "deviceState": 1, "collectionTime": int(uploaded),
-                    "dataList": [{"key": "GridVoltageL1L2", "value": "230"}],
-                }],
+                "deviceDataList": [
+                    {
+                        "deviceSn": SECRETS["INVERTER_SN"],
+                        "deviceState": 1,
+                        "collectionTime": int(uploaded),
+                        "dataList": [{"key": "GridVoltageL1L2", "value": "230"}],
+                    }
+                ],
             }
 
         worker.deye_latest = latest
