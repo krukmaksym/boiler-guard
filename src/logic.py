@@ -448,26 +448,38 @@ def cooldown_left(since, now, cooldown_seconds):
 # this much of it counts and the wait gets longer instead of trusting minutes nobody saw.
 COOLDOWN_COUNTED_STEP_SECONDS = 90
 
+# An upload that jumps further than this past the latest one is not trusted straight
+# away: Deye has returned stamped-ahead records, and counting one would move the wait
+# ahead of the uploads the inverter really made. The next upload decides: if the stream
+# kept moving past it, the jump was real (a gap); if it fell back, it was a glitch and is
+# dropped. Two upload intervals, so ordinary spacing (one may be missed) isn't held up.
+COOLDOWN_TRUSTED_GAP_SECONDS = 2 * COOLDOWN_COUNTED_STEP_SECONDS
+
 
 class Pending(NamedTuple):
     """The cooldown's saved wait (see parse_pending and track_cooldown)."""
 
-    first: float  # upload time of the first in-range reading of this count
-    last: float  # upload time of the latest one (-inf: none yet)
+    first: float  # upload time of the first trusted in-range reading of this count
+    last: float  # upload time of the latest trusted one (-inf: none yet)
     counted: float  # seconds of the uploads the wait has counted
     arrived: float  # Worker clock: when the first in-range reading arrived (outage length)
     counting: float  # Worker clock: when this count began ("stable for")
+    suspect: float = 0.0  # a jump too big to trust yet, until the next upload says (0: none)
+    suspect_at: float = 0.0  # Worker clock: when that jump was first seen (0: unknown)
 
 
 def parse_pending(text):
-    """(first, last, counted, arrived, counting) for the cooldown, saved as
-    "first|last|counted|arrived|counting": the first and latest in-range upload times,
+    """(first, last, counted, arrived, counting, suspect, suspect_at) for the cooldown.
+    Entry saves "first|last|counted|arrived|counting", so a version that only reads five
+    fields (main) can still take over: the first and latest trusted in-range upload times,
     the seconds of them the wait has counted, and on the Worker's clock when the first
-    in-range reading arrived (for the outage's length) and when this count began (for
-    how long the voltage was seen stable). None when missing or garbage. A plain time,
-    as main saves the wait, is only an arrival: the count starts at the next upload."""
+    in-range reading arrived (for the outage's length) and when this count began (for how
+    long the voltage was seen stable). A sixth field, saved by an earlier version of this
+    branch, is read as `suspect`; `suspect_at` then stays 0. None when missing or garbage.
+    A plain time, as main saves the wait, is only an arrival: the count starts at the
+    next upload."""
     parts = str(text).split("|") if text else []
-    if not 1 <= len(parts) <= 5:
+    if not 1 <= len(parts) <= 6:
         return None
     values = [parse_time(part) for part in parts]
     if any(value is None for value in values):
@@ -477,8 +489,23 @@ def parse_pending(text):
     first, last = values[0], values[1]
     counted = values[2] if len(values) >= 3 else last - first
     arrived = values[3] if len(values) >= 4 else first
-    counting = values[4] if len(values) == 5 else arrived
-    return Pending(first, last, counted, arrived, counting)
+    counting = values[4] if len(values) >= 5 else arrived
+    suspect = values[5] if len(values) == 6 else 0.0
+    return Pending(first, last, counted, arrived, counting, suspect)
+
+
+def parse_suspect(text):
+    """(upload time, Worker time) of a jump held for confirmation, saved as
+    "suspect|arrived": the upload that jumped and when it was first seen. (0, 0) when
+    missing or garbage. Entry keeps this in its own key, apart from the wait's five
+    fields, so a rollback to a version that only reads those five still works."""
+    parts = str(text).split("|") if text else []
+    if len(parts) != 2:
+        return 0.0, 0.0
+    values = [parse_time(part) for part in parts]
+    if any(value is None for value in values):
+        return 0.0, 0.0
+    return values[0], values[1]
 
 
 def track_cooldown(
@@ -486,21 +513,70 @@ def track_cooldown(
 ):
     """The cooldown after a switch-off, run on the inverter's upload times: the boiler
     may switch back on once in-range uploads add up to cooldown_seconds, each gap
-    between two of them counting at most `step` seconds. A gap over max_gap (data that
-    old isn't trusted at all) starts the count again. pending: parse_pending()'s value
+    between two of them counting at most `step` seconds. pending: parse_pending()'s value
     or None; seen: this in-range reading's upload time; arrived: now on the Worker's
     clock. The first arrival is kept (a long gap doesn't change when the grid came
-    back); a restart records its own. Returns (pending to save, seconds left)."""
+    back); a restart records its own. Returns (pending to save, seconds left).
+
+    A gap over max_gap (data that old isn't trusted at all) starts the count again, and
+    any jump over COOLDOWN_TRUSTED_GAP_SECONDS (max_gap included) is only acted on once
+    the next upload shows the stream kept moving (see Pending.suspect). Deye has served
+    uploads stamped ahead of the Worker clock and re-served old records, so a jump is not
+    trusted on its own: a repeated stamp or one behind `last` adds nothing, and a glitch
+    is dropped when the uploads fall back behind it. The first upload of a count is the
+    only one trusted unchecked; one stamped so far ahead that it can't be a clock skew is
+    replaced by the real upload behind it while nothing has been counted, so it doesn't
+    stall the wait (a record from before the dip, or a clock a little ahead, never
+    qualifies). A
+    confirmed jump past max_gap restarts at the upload that jumped, not at the later one
+    that confirmed it, so that real upload is not thrown away."""
     now = seen if arrived is None else arrived
     if pending is None:
         tracked = Pending(seen, seen, 0.0, now, now)
-    elif seen - pending.last > max_gap:
-        tracked = Pending(seen, seen, 0.0, pending.arrived, now)  # not seen for too long: count again
-    elif seen <= pending.last:
-        tracked = pending  # the same upload again, or an older one: nothing new seen
     else:
-        counted = pending.counted + min(seen - pending.last, step)
-        tracked = pending._replace(last=seen, counted=counted)
+        tracked = pending
+        if pending.suspect != 0.0:
+            if seen > pending.suspect:  # the uploads kept moving: the jump was real
+                gap = pending.suspect - pending.last
+                if gap > max_gap:
+                    # Too old to count from: start again at the upload that jumped (it is
+                    # real) rather than at this next one, which would throw it away.
+                    began = pending.suspect_at or now
+                    tracked = Pending(pending.suspect, pending.suspect, 0.0, pending.arrived, began)
+                else:
+                    tracked = pending._replace(
+                        last=pending.suspect,
+                        counted=pending.counted + min(gap, step),
+                        suspect=0.0,
+                        suspect_at=0.0,
+                    )
+            elif seen < pending.suspect:  # the stream fell back behind it: a glitch, drop it
+                tracked = pending._replace(suspect=0.0, suspect_at=0.0)
+            # seen == suspect: the same record again; keep waiting for a newer one
+        if tracked.last == -math.inf:  # main saved only an arrival: any upload starts
+            tracked = Pending(seen, seen, 0.0, tracked.arrived, now)
+        elif seen > tracked.last:
+            gap = seen - tracked.last
+            if gap > max_gap or gap > COOLDOWN_TRUSTED_GAP_SECONDS:
+                if tracked.suspect != seen or not tracked.suspect_at:
+                    tracked = tracked._replace(suspect=seen, suspect_at=now)  # hold it
+            else:
+                tracked = tracked._replace(last=seen, counted=tracked.counted + min(gap, step))
+        elif (
+            tracked.counted == 0.0
+            and tracked.first == tracked.last
+            and tracked.first - tracked.counting > COOLDOWN_TRUSTED_GAP_SECONDS
+            and tracked.last - seen <= max_gap
+        ):
+            # The first upload of this count was stamped further ahead of the clock when
+            # this count began than a real gap can be (a logger's clock may run a little
+            # ahead, not this far): count from the real upload behind it instead of
+            # stalling until the clock catches up. A record from before the dip is no
+            # such stamp, so it can't pull the count back; comparing with `counting` (not
+            # `arrived`) keeps a restarted count's own start out of it. `arrived`/
+            # `counting` stay: the grid came back when it did.
+            tracked = tracked._replace(first=seen, last=seen, suspect=0.0, suspect_at=0.0)
+        # else: the same upload again, or an older one: nothing new seen
     left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
     return tracked, left
 
