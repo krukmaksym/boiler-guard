@@ -569,22 +569,29 @@ class VoltageCooldownTest(EntryTestCase):
         # Back in range on arrival at minute 1, on at minute 11: 10 min, not 15.
         self.assertIn("стабільна вже 10 хв", [m for m in outbox if m][-1])
 
-    async def test_an_upload_time_ahead_of_this_clock_counts_as_now(self):
+    async def test_an_upload_time_ahead_of_this_clock_counts_nothing(self):
         worker = await self.low_voltage_off()
         await self.fill(worker, 230.0, 1, 2)
         self.at(worker, 230.0, 3)
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=-400))
         await worker.check({}, [], {})
-        await self.fill(worker, 230.0, 4, 4)  # the next normal upload still counts
-        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[2], 180)
+        self.assertEqual(
+            logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[1:3], (1_800_000_120, 60)
+        )
+        await self.fill(worker, 230.0, 4, 4)  # the next normal upload counts: 120 s on, one step
+        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[2], 150)
 
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
         worker.plug_data[entry.ON_PENDING_KEY] = str(self.now)  # as main saves it
         self.at(worker, 230.0, 1)
         outbox = []
-        await worker.check({}, outbox, {})
+        with mock.patch.object(entry, "log") as logged:
+            await worker.check({}, outbox, {})
         self.assertEqual([m for m in outbox if m], [])
+        lines = [call.args[0] for call in logged.call_args_list]
+        self.assertIn("wait saved by an older version: counting from this upload", lines)
+        self.assertFalse([line for line in lines if "inf" in line])
         self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[3], 1_800_000_000.0)
 
     async def test_count_updates_skip_the_kv_mirror(self):

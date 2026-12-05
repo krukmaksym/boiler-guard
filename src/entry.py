@@ -20,6 +20,7 @@ all once that time has passed: no cron work, 404 to every request.
 
 import asyncio
 import json
+import math
 import time
 from urllib.parse import urlencode, urlparse
 
@@ -979,7 +980,7 @@ class Default(WorkerEntrypoint):
             cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        seen = time.time() - max(run["data_age"], 0) if fresh else pending[1]
+        seen = time.time() - run["data_age"] if fresh and run["data_age"] >= 0 else pending[1]
         return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
@@ -1217,9 +1218,12 @@ class Default(WorkerEntrypoint):
             now = time.time()
             # The wait adds up the time Deye's uploads cover, not this clock's: late or
             # missing data never stands in for minutes nobody saw (see track_cooldown).
-            # An upload time ahead of this clock counts as now: it can't push `last` ahead.
-            seen = now - max(reading.data_age, 0) if reading.data_age is not None else now
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+            seen = now - reading.data_age if reading.data_age is not None else now
+            if reading.data_age is not None and reading.data_age < 0:
+                # An upload time ahead of this clock: counted as nothing new, so it can't push
+                # `last` ahead of the real uploads that follow.
+                seen = pending[1] if pending else now
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
             back_since, stable_since = tracked[3], tracked[4]  # this clock, like the switch-off time
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
@@ -1235,6 +1239,8 @@ class Default(WorkerEntrypoint):
             if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
+            elif pending[1] == -math.inf:
+                log("wait saved by an older version: counting from this upload")
             elif tracked[0] != pending[0]:
                 log(f"no in-range upload for {gap:.0f}s; the wait starts again")
             elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:

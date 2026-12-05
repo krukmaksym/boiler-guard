@@ -309,7 +309,7 @@ def on_switched(
     came back. The switch-off time is remembered too, so the switch-on says how long
     it lasted. cooldown_minutes: how long the voltage must stay in range before the
     boiler switches back on, named in the switch-off message. back_since: when the
-    voltage came back in range (the switch-on waited from then), if known.
+    voltage came back in range, if known; the outage or bad voltage lasted until then.
     disconnected: the inverter's grid relay was open (True), closed (False) or not
     reported (None) at the switch-off. stable_since: when the voltage was last seen
     continuously in range from (default back_since); "stable for" counts from it."""
