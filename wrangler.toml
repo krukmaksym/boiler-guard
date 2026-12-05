@@ -70,7 +70,9 @@ HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
 VOLTAGE_COOLDOWN_SECONDS = "600"
-MAX_DATA_AGE_SECONDS = "180"
+# Readings older than this are not trusted. Deye Cloud's collectionTime has run 4-5 min
+# behind since Dec 2026 (the logger still uploads), so 3 min rejected every reading.
+MAX_DATA_AGE_SECONDS = "480"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
@@ -155,7 +157,9 @@ HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
 VOLTAGE_COOLDOWN_SECONDS = "600"
-MAX_DATA_AGE_SECONDS = "180"
+# Readings older than this are not trusted. Deye Cloud's collectionTime has run 4-5 min
+# behind since Dec 2026 (the logger still uploads), so 3 min rejected every reading.
+MAX_DATA_AGE_SECONDS = "480"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
