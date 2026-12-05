@@ -46,6 +46,9 @@ REQUIRED_SECRETS = (
 TOKEN_KEY = "deye:token"  # noqa: S105
 TOKEN_BACKOFF_KEY = "deye:token_backoff"  # noqa: S105
 TOKEN_BACKOFF_SECONDS = 900  # don't hammer Deye's login (account lockout) on bad credentials
+LIMIT_BACKOFF_KEY = "deye:limit_backoff"  # "<count>|<until>" after Deye refused data for a limit
+LIMIT_BACKOFF_SECONDS = (120, 240)  # skip data calls this long, by consecutive refusals
+LIMIT_BACKOFF_TTL_SECONDS = 600  # how long the count lasts, so repeated refusals wait longer
 # This isolate's memory of the Deye token and the login backoff, used when KV can't be
 # read or written, so a KV outage neither blinds the guard nor lets it log in every
 # minute. Best effort: an isolate may be replaced at any time.
@@ -536,8 +539,10 @@ class Default(WorkerEntrypoint):
                 cached = MEMO.get("token")
             if cached:
                 return cached
-        if await self.login_backed_off():
-            raise logic.ApiError("Deye login failed recently; backing off")
+        backed_off = await self.login_backed_off()
+        if backed_off:
+            error = logic.DeyeLimitError if backed_off == "limit" else logic.ApiError
+            raise error("Deye login failed recently; backing off")
         status, data = await self.deye_post(
             "/v1.0/account/token",
             {
@@ -549,9 +554,9 @@ class Default(WorkerEntrypoint):
         )
         try:
             token, ttl = logic.parse_deye_token(status, data)
-        except logic.ApiError:
+        except logic.ApiError as exc:
             if logic.deye_login_backoff(status, data):
-                await self.back_off_login()
+                await self.back_off_login("limit" if isinstance(exc, logic.DeyeLimitError) else "1")
             raise
         MEMO["token"] = token
         try:
@@ -562,19 +567,22 @@ class Default(WorkerEntrypoint):
         return token
 
     async def login_backed_off(self):
+        """The pause's kind ("limit" or "1") while logins are paused, else None."""
         if time.time() < MEMO.get("backoff_until", 0):
-            return True
+            return MEMO.get("backoff_kind", "1")
         try:
-            return bool(await self.kv_get(TOKEN_BACKOFF_KEY))
+            return await self.kv_get(TOKEN_BACKOFF_KEY) or None
         except Exception as exc:
             log(f"Deye login backoff unreadable in KV: {type(exc).__name__}")
-            return False
+            return None
 
-    async def back_off_login(self):
-        """No Deye login for TOKEN_BACKOFF_SECONDS (remembered in memory too, for when KV is down)."""
+    async def back_off_login(self, kind="1"):
+        """No Deye login for TOKEN_BACKOFF_SECONDS (remembered in memory too, for when KV
+        is down). kind: "limit" when Deye refused for a limit, so alerts can say so."""
         MEMO["backoff_until"] = time.time() + TOKEN_BACKOFF_SECONDS
+        MEMO["backoff_kind"] = kind
         try:
-            await self.kv_put(TOKEN_BACKOFF_KEY, "1", TOKEN_BACKOFF_SECONDS)
+            await self.kv_put(TOKEN_BACKOFF_KEY, kind, TOKEN_BACKOFF_SECONDS)
         except Exception as exc:
             log(f"Deye login backoff not saved to KV: {type(exc).__name__}")
 
@@ -583,6 +591,8 @@ class Default(WorkerEntrypoint):
         for refresh in (False, True):
             token = await self.deye_token(secrets, refresh=refresh)
             status, data = await self.deye_post("/v1.0/device/latest", payload, token=token)
+            if status == 429:
+                raise logic.DeyeLimitError("Deye /device/latest: HTTP 429")
             if not logic.is_deye_auth_error(status, data):
                 return data
         # Even a brand-new token was refused: another login won't help, and one every
@@ -593,8 +603,53 @@ class Default(WorkerEntrypoint):
     async def deye_reading(self, secrets):
         """A logic.Reading from one Deye call. Its voltage is None when Deye is
         unavailable for any reason, and its problem is then (code, log detail)."""
+        backoff = await self.limit_backoff()
+        if backoff and backoff[1] - time.time() > 5:  # a cron run may start a little early
+            return logic.Reading(problem=("limit", "backing off after a Deye limit"))
+        reading = await self.fetch_reading(secrets)
+        limited = bool(reading.problem) and reading.problem[0] == "limit"
+        if limited or backoff:  # a new refusal waits longer; any other answer clears it
+            await self.set_limit_backoff((backoff[0] if backoff else 0) + 1 if limited else 0)
+        return reading
+
+    async def limit_backoff(self):
+        """(consecutive limit refusals, skip data calls until) or None."""
+        saved = MEMO.get("limit_backoff")
+        try:
+            value = await self.kv_get(LIMIT_BACKOFF_KEY)
+            saved = value.split("|") if value else None
+        except Exception as exc:
+            log(f"Deye limit backoff unreadable in KV: {type(exc).__name__}")
+        try:
+            return (int(saved[0]), float(saved[1])) if saved else None
+        except (ValueError, IndexError):
+            return None
+
+    async def set_limit_backoff(self, count):
+        """Skip data calls after `count` refusals in a row (0: clear). Deye asks for a
+        backoff on limits; the cap stays well under MAX_DATA_AGE_SECONDS."""
+        if not count:
+            MEMO.pop("limit_backoff", None)
+            try:
+                await self.env.STATE.delete(LIMIT_BACKOFF_KEY)
+            except Exception as exc:
+                log(f"Deye limit backoff not cleared in KV: {type(exc).__name__}")
+            return
+        wait = LIMIT_BACKOFF_SECONDS[min(count, len(LIMIT_BACKOFF_SECONDS)) - 1]
+        value = f"{count}|{time.time() + wait}"
+        MEMO["limit_backoff"] = value.split("|")
+        log(f"Deye limit: no data calls for {wait} s")
+        try:
+            await self.kv_put(LIMIT_BACKOFF_KEY, value, LIMIT_BACKOFF_TTL_SECONDS)
+        except Exception as exc:
+            log(f"Deye limit backoff not saved to KV: {type(exc).__name__}")
+
+    async def fetch_reading(self, secrets):
         try:
             data = await self.deye_latest(secrets)
+        except logic.DeyeLimitError as exc:
+            log(f"Deye limit: {error_summary(exc)[1]}")
+            return logic.Reading(problem=("limit", type(exc).__name__))
         except Exception as exc:  # network errors, bad token response, ...
             # Only our own messages: a runtime error's text may hold a URL (see error_summary).
             log(f"Deye unavailable: {error_summary(exc)[1]}")

@@ -21,6 +21,10 @@ class ApiError(Exception):
     """An upstream API returned something we can't use. Never carries secrets."""
 
 
+class DeyeLimitError(ApiError):
+    """Deye refused for a rate or quota limit (HTTP 429 or a DEYE_LIMIT_CODES code)."""
+
+
 def deye_url(base, path, query=None):
     """Build a Deye URL, refusing any endpoint outside DEYE_READ_ONLY_PATHS
     and any host other than *.deyecloud.com (or a local mock over http)."""
@@ -51,7 +55,8 @@ def parse_deye_token(status, data):
     """Return (access_token, ttl_seconds) from a Deye /account/token response."""
     if status != 200 or not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
-        raise ApiError(f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={msg!r})")
+        error = DeyeLimitError if deye_limited(status, data) else ApiError
+        raise error(f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={msg!r})")
     token = data.get("accessToken")
     if not isinstance(token, str) or not token:
         raise ApiError("Deye token response has no accessToken")
@@ -76,6 +81,11 @@ def deye_code(data):
     """Deye's response code as text ("1000000" is success), or None."""
     code = data.get("code") if isinstance(data, dict) else None
     return None if code is None else str(code)
+
+
+def deye_limited(status, data):
+    """True when Deye refused for a rate or quota limit."""
+    return status == 429 or deye_code(data) in DEYE_LIMIT_CODES
 
 
 def deye_login_backoff(status, data=None):
@@ -139,9 +149,10 @@ def battery_power(data, sn, now, key="BatteryPower", max_age_seconds=180):
 def reading_problem(data, sn, now, key="GridVoltageL1L2", max_age_seconds=180):
     """Why grid_voltage() gives None, as (code, log detail); None when it doesn't.
 
-    Codes: "api" (Deye said no), "missing" (inverter not in the response),
-    "offline" (Deye marks the inverter offline), "stale" (no fresh upload),
-    "no_value" (the voltage key is missing or not a number).
+    Codes: "api" (Deye said no), "limit" (Deye refused for a rate or quota limit),
+    "missing" (inverter not in the response), "offline" (Deye marks the inverter
+    offline), "stale" (no fresh upload), "no_time" (no upload time), "clock" (upload
+    time in the future), "no_value" (the voltage key is missing or not a number).
     """
     return device_readings(data, sn, now, key=key, max_age_seconds=max_age_seconds).problem
 
@@ -253,14 +264,14 @@ def _fresh_device(data, sn, now, max_age_seconds):
 
     collected = device.get("collectionTime")
     if not isinstance(collected, (int, float)) or isinstance(collected, bool):
-        return None, None, ("stale", "no collectionTime")
+        return None, None, ("no_time", "no collectionTime")
     if collected > 1e12:  # milliseconds
         collected /= 1000
     age = now - collected
     if age > max_age_seconds:
         return None, age, ("stale", f"last upload {age / 60:.0f} min ago")
     if -age > max_age_seconds:  # beyond clock skew: it would count as fresh for good
-        return None, None, ("stale", f"upload time {-age / 60:.0f} min in the future")
+        return None, None, ("clock", f"upload time {-age / 60:.0f} min in the future")
     return device, age, None
 
 

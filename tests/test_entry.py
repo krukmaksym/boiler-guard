@@ -959,6 +959,14 @@ class BlindFailSafeTest(EntryTestCase):
         self.assertEqual(await self.run_at(worker, state, 1000 + 16 * 60), [])
         worker.shelly.assert_not_awaited()  # done: no Shelly call for the rest of the gap
 
+    async def test_stale_alert_shows_the_data_age(self):
+        worker, state = self.blind_worker(), {}
+        stale = logic.Reading(problem=("stale", "last upload 5 min ago"), data_age=290)
+        worker.deye_reading.return_value = stale
+        await self.run_at(worker, state, 1000)
+        alert = await self.run_at(worker, state, 1000 + 5 * 60)
+        self.assertIn("останні дані — 5 хв тому", alert[0])
+
     async def test_zero_turns_it_off(self):
         worker, state = self.blind_worker(), {}
         worker.env.BLIND_OFF_SECONDS = "0"
@@ -1071,6 +1079,54 @@ class DeyeLoginBackoffTest(EntryTestCase):
     async def test_refused_login_backs_off(self):
         data = await self.login(200, {"success": False, "msg": "bad password"})
         self.assertIn(entry.TOKEN_BACKOFF_KEY, data)
+
+    async def test_server_fault_code_does_not_back_off(self):
+        data = await self.login(200, {"success": False, "code": "3201001"})
+        self.assertNotIn(entry.TOKEN_BACKOFF_KEY, data)
+
+
+class DeyeLimitTest(EntryTestCase):
+    """Rate and quota refusals: named as "limit" in alerts, and data calls back off."""
+
+    def limited_worker(self, latest):
+        worker = self.worker()
+        del worker.deye_reading  # the real one
+        worker.deye_latest = latest
+        return worker
+
+    async def reading_at(self, worker, at):
+        with mock.patch.object(entry.time, "time", return_value=at):
+            return await worker.deye_reading(SECRETS)
+
+    async def test_a_login_refused_for_a_limit_is_named_and_remembered(self):
+        worker = self.worker()
+        del worker.deye_reading
+        worker.deye_post = mock.AsyncMock(return_value=(200, {"success": False, "code": "2101045"}))
+        self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
+        self.assertEqual(worker.env.STATE.data[entry.TOKEN_BACKOFF_KEY], "limit")
+        worker.env.STATE.data.pop(entry.LIMIT_BACKOFF_KEY)  # past the data backoff: the login pause
+        self.assertEqual((await self.reading_at(worker, 1300)).problem[0], "limit")
+        self.assertEqual(worker.deye_post.await_count, 1)  # no login during the pause
+
+    async def test_http_429_on_data_is_a_limit(self):
+        worker = self.worker({entry.TOKEN_KEY: "cached"})
+        del worker.deye_reading
+        worker.deye_post = mock.AsyncMock(return_value=(429, None))
+        self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
+
+    async def test_data_calls_back_off_longer_then_clear(self):
+        limited = {"success": False, "code": "2101010", "msg": "exceed appId dayLimit"}
+        latest = mock.AsyncMock(return_value=limited)
+        worker = self.limited_worker(latest)
+        self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
+        await self.reading_at(worker, 1060)  # within 2 min: skipped
+        self.assertEqual(latest.await_count, 1)
+        await self.reading_at(worker, 1120)  # refused again: now 4 min
+        await self.reading_at(worker, 1300)
+        self.assertEqual(latest.await_count, 2)
+        latest.return_value = {"success": False, "code": "3201001"}  # another answer
+        self.assertEqual((await self.reading_at(worker, 1360)).problem[0], "api")
+        self.assertNotIn(entry.LIMIT_BACKOFF_KEY, worker.env.STATE.data)
 
 
 class DeyeTokenWithoutKvTest(EntryTestCase):

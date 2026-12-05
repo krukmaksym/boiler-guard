@@ -68,6 +68,11 @@ class BlindTest(unittest.TestCase):
     def test_api_limits_have_their_own_reason(self):
         self.assertIn("ліміт API", notify.blind_message("limit"))
 
+    def test_clock_and_missing_time_are_not_blamed_on_the_logger(self):
+        self.assertIn("збій годинника", notify.blind_message("clock"))
+        self.assertIn("час останніх даних", notify.blind_message("no_time"))
+        self.assertNotIn("інтернету", notify.blind_message("clock"))
+
     def test_short_glitch_is_silent(self):
         state = {}
         notify.on_voltage(state, None, T0)
