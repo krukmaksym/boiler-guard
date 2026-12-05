@@ -241,13 +241,16 @@ class CooldownTest(unittest.TestCase):
 
     def test_parse_pending(self):
         parse = logic.parse_pending
-        self.assertEqual(
-            parse("100.5|160|45|130|140|170"), (100.5, 160.0, 45.0, 130.0, 140.0, 170.0)
-        )
-        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0, 0.0))
-        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0, 0.0))
+        self.assertEqual(parse("100.5|160|45|130|140|170"), (100.5, 160.0, 45.0, 130.0, 140.0, 170.0, 0.0))
+        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0, 0.0, 0.0))
+        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0, 0.0, 0.0))
         for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5|6|7"):
             self.assertIsNone(parse(bad))
+
+    def test_parse_suspect(self):
+        self.assertEqual(logic.parse_suspect("100|130"), (100.0, 130.0))
+        for bad in (None, "", "100", "100|x", "1|2|3"):
+            self.assertEqual(logic.parse_suspect(bad), (0.0, 0.0))
 
     def test_a_wait_saved_by_main_keeps_its_arrival_and_counts_from_the_next_upload(self):
         pending = logic.parse_pending("100")  # main's plain Worker-clock start
@@ -268,6 +271,15 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(track(logic.Pending(NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
         self.assertEqual(track(None, NOW, 0, 420)[1], 0)
 
+    def test_a_glitched_first_upload_is_replaced_by_the_real_one_behind_it(self):
+        first = logic.track_cooldown(None, NOW + 300, 300, 420, NOW)[0]
+        self.assertEqual(first, logic.Pending(NOW + 300, NOW + 300, 0.0, NOW, NOW))
+        # The next real upload is behind it: the count moves there, with nothing counted.
+        adopted, left = logic.track_cooldown(first, NOW + 60, 300, 420, NOW + 60)
+        self.assertEqual(adopted, logic.Pending(NOW + 60, NOW + 60, 0.0, NOW, NOW))
+        counted, left = logic.track_cooldown(adopted, NOW + 120, 300, 420, NOW + 120)
+        self.assertEqual((counted.last, counted.counted, left), (NOW + 120, 60.0, 240))
+
     def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
         track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
         pending = logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
@@ -284,9 +296,12 @@ class CooldownTest(unittest.TestCase):
         # grid didn't go away, so the arrival stays; "stable for" counts from the restart.
         late = NOW + 481
         held = track(pending, late, 300, 420, late)[0]
-        self.assertEqual((held.last, held.counted, held.suspect), (NOW + 60, 60.0, late))
+        self.assertEqual(
+            (held.last, held.counted, held.suspect, held.suspect_at), (NOW + 60, 60.0, late, late)
+        )
+        # The restart begins at the held upload, which was real, not at the next one.
         restarted = track(held, late + 70, 300, 420, late + 140)[0]
-        self.assertEqual(restarted, logic.Pending(late + 70, late + 70, 0.0, NOW + 9, late + 140))
+        self.assertEqual(restarted, logic.Pending(late, late + 70, 70.0, NOW + 9, late))
 
     def test_the_same_or_an_older_upload_adds_nothing(self):
         pending = logic.Pending(NOW, NOW + 120, 120.0, NOW, NOW)

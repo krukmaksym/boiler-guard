@@ -60,8 +60,11 @@ MEMO = {}
 DESIRED_KEY = "state:desired"
 HELD_ON = logic.HELD_ON  # saved values of DESIRED_KEY besides "on"/"off": see logic.plan
 COOLDOWN_OFF = logic.COOLDOWN_OFF
-# The cooldown's wait, "first|last|counted|arrived|counting|suspect" (see logic.parse_pending).
+# The cooldown's wait, "first|last|counted|arrived|counting" (see logic.parse_pending).
 ON_PENDING_KEY = "state:on_pending"
+# A jump in the upload time held until the next upload confirms it, "suspect|arrived"
+# (see logic.parse_suspect). Apart from the wait so main can still read the five fields.
+ON_SUSPECT_KEY = "state:on_suspect"
 MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = automatic
 # Set for a few minutes after the admin presses ⛔: the cron then checks the plug really
 # stayed off (a switch-on racing the press, or reading a not-yet-visible mode from KV,
@@ -119,7 +122,7 @@ def log(message):
 # The plug state is kept in one Durable Object instead of KV: KV is eventually
 # consistent (a read elsewhere can return a value up to ~60 s old), which could end
 # the cooldown early or miss an admin's hold. Everything else stays in KV.
-PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY})
+PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY})
 PLUG_OBJECT_NAME = "plug"  # one object per Worker: there is one plug
 MIGRATED_KEY = "migrated_from_kv"  # set once the KV values were copied over
 EXPIRES_SUFFIX = "|expires"  # epoch seconds after which a value counts as gone
@@ -517,6 +520,25 @@ class Default(WorkerEntrypoint):
     async def clear_on_pending(self):
         """The voltage left the range again (or the boiler is back on): the wait restarts."""
         await self.state_delete(ON_PENDING_KEY)
+        await self.state_delete(ON_SUSPECT_KEY)
+
+    async def pending_state(self):
+        """The saved wait with the held jump, if any, attached. The jump has its own key
+        so main can still read the five-field wait when rolling back."""
+        pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+        if pending is None or pending.last == -math.inf:
+            return pending
+        suspect, suspect_at = logic.parse_suspect(await self.state_get(ON_SUSPECT_KEY))
+        if suspect <= pending.last:  # none, or one an older version already moved past
+            return pending
+        return pending._replace(suspect=suspect, suspect_at=suspect_at)
+
+    async def save_suspect(self, tracked):
+        """Store the held jump, or clear it (see pending_state)."""
+        if tracked.suspect:
+            await self.state_put(ON_SUSPECT_KEY, f"{float(tracked.suspect)}|{float(tracked.suspect_at)}")
+        else:
+            await self.state_delete(ON_SUSPECT_KEY)
 
     async def kv_put(self, key, value, ttl=None):
         if ttl:
@@ -979,7 +1001,7 @@ class Default(WorkerEntrypoint):
         one the uploads seen so far are all there is to go on."""
         if (await self.saved_desired())[0] != COOLDOWN_OFF:
             return None
-        pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+        pending = await self.pending_state()
         if pending is None:
             return None
         run = run or {}
@@ -1236,7 +1258,7 @@ class Default(WorkerEntrypoint):
             now = time.time()
             # The wait adds up the time Deye's uploads cover, not this clock's: late or
             # missing data never stands in for minutes nobody saw (see track_cooldown).
-            pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
+            pending = await self.pending_state()
             # Upload times are compared only with upload times, on the inverter's clock,
             # so a logger clock running ahead of this one still counts. A jump far past
             # the last trusted upload is held until the next one confirms it, and a re-read
@@ -1249,19 +1271,38 @@ class Default(WorkerEntrypoint):
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload: about one write a minute while waiting
-                value = "|".join(str(float(part)) for part in tracked)
-                if pending is None or tracked.first != pending.first:
-                    await self.state_put(ON_PENDING_KEY, value)
-                else:  # only the count moved on: the Durable Object alone, no KV write each minute
-                    await self.plug().put_value(ON_PENDING_KEY, value, 0)
+                if pending is None or tracked[:5] != pending[:5]:
+                    value = "|".join(str(float(part)) for part in tracked[:5])
+                    if pending is None or tracked.first != pending.first:
+                        await self.state_put(ON_PENDING_KEY, value)
+                    else:  # only the count moved on: the Durable Object alone, no KV write each minute
+                        await self.plug().put_value(ON_PENDING_KEY, value, 0)
+                if tracked.suspect:
+                    if pending is None or (tracked.suspect, tracked.suspect_at) != (
+                        pending.suspect,
+                        pending.suspect_at,
+                    ):
+                        await self.save_suspect(tracked)
+                elif pending is not None and pending.suspect:
+                    await self.save_suspect(tracked)  # a held jump was confirmed or dropped
             gap = tracked.last - pending.last if pending else 0
             if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
             elif pending.last == -math.inf:
                 log("wait saved by an older version: counting from this upload")
+            elif tracked.first != pending.first and tracked.first == tracked.last:
+                # The first upload of the wait was stamped ahead of the real ones: count
+                # from the upload behind it instead of waiting for this clock.
+                log(
+                    f"the first upload of the wait was {pending.first - tracked.first:.0f}s ahead; "
+                    "counting from the uploads behind it"
+                )
             elif tracked.first != pending.first:
-                log(f"no in-range upload for {gap:.0f}s; the wait starts again")
+                # The held jump was real: the count starts at that upload, not at the
+                # later one that confirmed it.
+                restarted = pending.suspect or tracked.first
+                log(f"no in-range upload for {restarted - pending.last:.0f}s; the wait starts again")
             elif tracked.suspect != pending.suspect and tracked.suspect:
                 # A jump this big is only counted if the next upload keeps moving past it.
                 log(
@@ -1269,9 +1310,10 @@ class Default(WorkerEntrypoint):
                     "waiting for the next upload to confirm it"
                 )
             elif tracked.suspect != pending.suspect and pending.suspect and tracked.last < pending.suspect:
-                log(f"the upload time fell back {pending.suspect - pending.last:.0f}s; ignoring the jump")
+                log(f"the upload time fell back {pending.suspect - seen:.0f}s; ignoring the jump")
             elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:
-                log(f"{gap:.0f}s between uploads; {logic.COOLDOWN_COUNTED_STEP_SECONDS}s of it counts")
+                counted = tracked.counted - pending.counted
+                log(f"{gap:.0f}s between uploads; {counted:.0f}s of it counts")
             log(f"grid {voltage:.1f}V{age_text} back in range; switching on after {cooldown}s of it")
             await self.enforce_hold(secrets, channel, run)
             return
