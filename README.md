@@ -19,8 +19,10 @@ Every minute:
      keeps its current state.
    - If Deye refuses for a rate or quota limit (HTTP 429, or codes `1001001`, `2101002`,
      `2101045`, `2101010`), data calls pause for 2 minutes, then 4 after another refusal
-     in a row; any other answer from Deye resets that count. The cap stays under the 5-minute
-     "no data" alert and `BLIND_OFF_SECONDS`.
+     in a row; any other answer from Deye resets that count. Every run that could send the
+     5-minute "no data" alert or switch off after `BLIND_OFF_SECONDS` asks Deye anyway (a
+     login paused for a limit too), even when the cron skipped a run, so neither fires
+     while Deye has already recovered.
    - Fail-safe: once that has lasted `BLIND_OFF_SECONDS` (900 s; `0` turns this off),
      a boiler that is on is switched off, since the grid may have gone together with the
      data. It switches back on by the usual path: a reading in range, then the cooldown.

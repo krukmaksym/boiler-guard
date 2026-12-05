@@ -261,6 +261,7 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
             return blind_message(reason, max(round(left / 60), 1) if left > 0 else None, data_age)
         return None
     notified = state.pop("blind_notified", False)
+    state.pop("blind_forced", None)  # entry.check's record of forced Deye calls this gap
     since = state.pop("blind_since", now)
     return blind_recovered_message(voltage, now - since) if notified else None
 

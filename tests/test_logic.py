@@ -79,6 +79,8 @@ class GridVoltageTest(unittest.TestCase):
         self.assertEqual(code(deye(state=2)), "offline")
         self.assertEqual(code(deye(collected=None)), "no_time")
         self.assertEqual(code(deye(collected=NOW + 3600)), "clock")
+        for bad in (math.nan, math.inf, -math.inf):  # json.loads accepts NaN and Infinity
+            self.assertEqual(code(deye(collected=bad)), "no_time")
         stale = logic.reading_problem(deye(collected=NOW - 1800), SN, NOW)
         self.assertEqual(stale, ("stale", "last upload 30 min ago"))
         self.assertEqual(code(deye(voltage="n/a")), "no_value")
@@ -553,6 +555,27 @@ class OffGridTest(unittest.TestCase):
         self.assertFalse(logic.off_grid(230.0, None))  # nothing says otherwise
 
 
+class BlindThresholdDueTest(unittest.TestCase):
+    def test_every_run_from_a_threshold_until_it_has_passed(self):
+        due = logic.blind_threshold_due
+        self.assertFalse(due(None, (300, 900)))
+        self.assertFalse(due(239.5, (300, 900)))
+        self.assertTrue(due(296, (300, 900)))  # a run starting a little early
+        self.assertTrue(due(354, (300, 900)))
+        self.assertTrue(due(420, (300, 900)))  # the runs at 300 and 360 were skipped
+        self.assertFalse(due(420, (300, 900), forced=300))  # the alert already fired
+        self.assertTrue(due(899.5, (300, 900), forced=300))
+        self.assertFalse(due(899.5, (300, 0), forced=300))  # BLIND_OFF_SECONDS = 0: no fail-safe
+
+    def test_passed_is_the_highest_threshold_reached(self):
+        passed = logic.blind_threshold_passed
+        self.assertEqual(passed(296, (300, 900)), 0)  # early: the next run asks again
+        self.assertEqual(passed(301, (300, 900)), 300)
+        self.assertEqual(passed(950, (300, 900)), 900)
+        self.assertEqual(passed(301, (300, 900), forced=900), 900)
+        self.assertEqual(passed(950, (300, 0)), 300)
+
+
 class TimeToEmptyTest(unittest.TestCase):
     def test_ah_left_over_the_discharging_current(self):
         self.assertAlmostEqual(logic.time_to_empty(70.0, 1000.0, 100.0, 10.0, 20.0), 3 * 3600)
@@ -619,6 +642,7 @@ class DeviceReadingsTest(unittest.TestCase):
             grid_current=8.12,
             battery_capacity_ah=100.0,
             battery_current=-21.3,
+            uploaded=NOW - 60,
         )
         self.assertEqual(logic.device_readings(with_load, SN, NOW), expected)
 
