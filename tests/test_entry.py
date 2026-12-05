@@ -1129,6 +1129,14 @@ class DeyeLimitTest(EntryTestCase):
         self.assertEqual((await self.reading_at(worker, 1360)).problem[0], "api")
         self.assertNotIn(entry.LIMIT_BACKOFF_KEY, worker.env.STATE.data)
 
+    async def test_a_refusal_inside_the_window_is_not_counted_again(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
+        worker = self.limited_worker(latest)
+        await self.reading_at(worker, 1000)  # count 1, until 1120
+        await self.reading_at(worker, 1116)  # within the early-start slack: a concurrent call
+        self.assertEqual(latest.await_count, 2)
+        self.assertTrue(worker.env.STATE.data[entry.LIMIT_BACKOFF_KEY].startswith("1|1120"))
+
     async def test_a_network_error_keeps_the_count(self):
         latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
         worker = self.limited_worker(latest)

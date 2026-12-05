@@ -48,7 +48,7 @@ TOKEN_BACKOFF_KEY = "deye:token_backoff"  # noqa: S105
 TOKEN_BACKOFF_SECONDS = 900  # don't hammer Deye's login (account lockout) on bad credentials
 LIMIT_BACKOFF_KEY = "deye:limit_backoff"  # "<count>|<until>" after Deye refused data for a limit
 LIMIT_BACKOFF_SECONDS = (120, 240)  # skip data calls this long, by consecutive refusals
-LIMIT_BACKOFF_TTL_SECONDS = 600  # how long the count lasts, so repeated refusals wait longer
+LIMIT_BACKOFF_TTL_SECONDS = 600  # how long the count lasts after `until`, so repeated refusals wait longer
 # This isolate's memory of the Deye token and the login backoff, used when KV can't be
 # read or written, so a KV outage neither blinds the guard nor lets it log in every
 # minute. Best effort: an isolate may be replaced at any time.
@@ -608,8 +608,11 @@ class Default(WorkerEntrypoint):
             return logic.Reading(problem=("limit", "backing off after a Deye limit"))
         reading = await self.fetch_reading(secrets)
         kind = reading.problem[0] if reading.problem else None
-        if kind == "limit":  # a new refusal waits longer
-            await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
+        if kind == "limit":
+            # A new refusal waits longer; one inside the current window (a concurrent
+            # /status and cron run) was already counted.
+            if not (backoff and backoff[1] > time.time()):
+                await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
         elif backoff and kind != "unreachable":  # Deye answered otherwise: clear it
             await self.set_limit_backoff(0)
         return reading
@@ -630,14 +633,15 @@ class Default(WorkerEntrypoint):
                 found.append((int(item[0]), float(item[1])))
             except (TypeError, ValueError, IndexError):
                 pass
-        # Memory has no TTL: drop what KV would have expired by now.
+        # Memory has no TTL: drop what KV has expired by now (both run from `until`).
         now = time.time()
         found = [b for b in found if now < b[1] + LIMIT_BACKOFF_TTL_SECONDS]
         return max(found, key=lambda b: (b[1], b[0])) if found else None
 
     async def set_limit_backoff(self, count):
         """Skip data calls after `count` refusals in a row (0: clear). Deye asks for a
-        backoff on limits; the cap stays well under MAX_DATA_AGE_SECONDS."""
+        backoff on limits. The cap must stay under notify.BLIND_AFTER_SECONDS (300 s) and
+        BLIND_OFF_SECONDS (900 s), so a recovered Deye is seen before either fires."""
         if not count:
             MEMO.pop("limit_backoff", None)
             try:
@@ -650,7 +654,7 @@ class Default(WorkerEntrypoint):
         MEMO["limit_backoff"] = value.split("|")
         log(f"Deye limit: no data calls for {wait} s")
         try:
-            await self.kv_put(LIMIT_BACKOFF_KEY, value, LIMIT_BACKOFF_TTL_SECONDS)
+            await self.kv_put(LIMIT_BACKOFF_KEY, value, wait + LIMIT_BACKOFF_TTL_SECONDS)
         except Exception as exc:
             log(f"Deye limit backoff not saved to KV: {type(exc).__name__}")
 
