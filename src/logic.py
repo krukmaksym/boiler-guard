@@ -25,6 +25,10 @@ class DeyeLimitError(ApiError):
     """Deye refused for a rate or quota limit (HTTP 429 or a DEYE_LIMIT_CODES code)."""
 
 
+class DeyeLimitPause(DeyeLimitError):
+    """No Deye call was made: logins are paused after Deye refused one for a limit."""
+
+
 def deye_url(base, path, query=None):
     """Build a Deye URL, refusing any endpoint outside DEYE_READ_ONLY_PATHS
     and any host other than *.deyecloud.com (or a local mock over http)."""
@@ -436,34 +440,42 @@ COOLDOWN_COUNTED_STEP_SECONDS = 90
 
 
 def parse_pending(text):
-    """(first, last, counted) for the cooldown's in-range uploads, saved as
-    "first|last|counted": the first and latest upload times and the seconds of them
-    the wait has counted. None when missing or garbage. Older values still read: a plain
-    time as (t, t, 0), and "first|last" as having counted all of it."""
+    """(first, last, counted, arrived) for the cooldown, saved as
+    "first|last|counted|arrived": the first and latest in-range upload times, the
+    seconds of them the wait has counted, and when (Worker clock) the first in-range
+    reading arrived, for the messages. None when missing or garbage. Older values still
+    read: a plain time as (t, t, 0, t), "first|last" as having counted all of it."""
     parts = str(text).split("|") if text else []
-    if not 1 <= len(parts) <= 3:
+    if not 1 <= len(parts) <= 4:
         return None
     values = [parse_time(part) for part in parts]
     if any(value is None for value in values):
         return None
     first, last = values[0], values[min(len(values), 2) - 1]
-    counted = values[2] if len(values) == 3 else last - first
-    return first, last, counted
+    counted = values[2] if len(values) >= 3 else last - first
+    arrived = values[3] if len(values) == 4 else first
+    return first, last, counted, arrived
 
 
-def track_cooldown(pending, seen, cooldown_seconds, max_gap, step=COOLDOWN_COUNTED_STEP_SECONDS):
+def track_cooldown(
+    pending, seen, cooldown_seconds, max_gap, arrived=None, step=COOLDOWN_COUNTED_STEP_SECONDS
+):
     """The cooldown after a switch-off, run on the inverter's upload times: the boiler
     may switch back on once in-range uploads add up to cooldown_seconds, each gap
     between two of them counting at most `step` seconds. A gap over max_gap (data that
-    old isn't trusted at all) starts the wait again. pending: parse_pending()'s value or
-    None; seen: this in-range reading's upload time. Returns (pending to save, seconds left)."""
-    if pending is None or seen - pending[1] > max_gap:
-        tracked = (seen, seen, 0.0)  # (re)starts: nothing seen before, or not for too long
+    old isn't trusted at all) starts the count again. pending: parse_pending()'s value
+    or None; seen: this in-range reading's upload time; arrived: now on the Worker's
+    clock, kept from the first reading (a long gap doesn't change when the grid came
+    back). Returns (pending to save, seconds left)."""
+    if pending is None:
+        tracked = (seen, seen, 0.0, seen if arrived is None else arrived)
+    elif seen - pending[1] > max_gap:
+        tracked = (seen, seen, 0.0, pending[3])  # not seen for too long: count again
     elif seen <= pending[1]:
         tracked = pending  # the same upload again, or an older one: nothing new seen
     else:
-        first, last, counted = pending
-        tracked = (first, seen, counted + min(seen - last, step))
+        first, last, counted, since = pending
+        tracked = (first, seen, counted + min(seen - last, step), since)
     left = min(max(cooldown_seconds - tracked[2], 0.0), float(cooldown_seconds))
     return tracked, left
 

@@ -544,7 +544,7 @@ class Default(WorkerEntrypoint):
                 return cached
         backed_off = await self.login_backed_off()
         if backed_off:
-            error = logic.DeyeLimitError if backed_off == "limit" else logic.ApiError
+            error = logic.DeyeLimitPause if backed_off == "limit" else logic.ApiError
             raise error("Deye login failed recently; backing off")
         status, data = await self.deye_post(
             "/v1.0/account/token",
@@ -614,7 +614,9 @@ class Default(WorkerEntrypoint):
             return logic.Reading(problem=("limit", "backing off after a Deye limit"))
         reading = await self.fetch_reading(secrets)
         kind = reading.problem[0] if reading.problem else None
-        if kind == "limit":
+        if kind == "limit" and reading.problem[1] == logic.DeyeLimitPause.__name__:
+            pass  # the login pause refused without asking Deye: neither counted nor cleared
+        elif kind == "limit":
             # Every call that got here saw no pause, so each refusal counts once: runs
             # racing past the same pause both write the same next count.
             await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
@@ -949,7 +951,7 @@ class Default(WorkerEntrypoint):
             "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),
             "power": power,
-            "wait_seconds": await self.cooldown_remaining(run.get("data_age")),
+            "wait_seconds": await self.cooldown_remaining(run),
             **self.reply_limits(with_off=True),
             "durations": await self.durations(run, plug, power, energy),
         }
@@ -958,21 +960,26 @@ class Default(WorkerEntrypoint):
         """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""
         return self.whole("MAX_DATA_AGE_SECONDS", "420", " of seconds")
 
-    async def cooldown_remaining(self, data_age=None):
+    async def cooldown_remaining(self, run=None):
         """Seconds until a voltage switch-off may end (the voltage is back in range and
-        has to stay there), or None when the boiler isn't waiting for that. The wait runs
-        on upload times (see check()): data_age is this run's reading's, if it has one;
-        without it, the uploads seen so far are all there is to go on."""
+        has to stay there), or None when the boiler isn't waiting for that. run: this
+        invocation's reading. It counts as check() would count it: a fresh one in range
+        adds to the wait, a fresh one out of range ends it (None), and without a fresh
+        one the uploads seen so far are all there is to go on."""
         if (await self.saved_desired())[0] != COOLDOWN_OFF:
             return None
         pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
         if pending is None:
             return None
+        run = run or {}
+        fresh = run.get("voltage") is not None and run.get("data_age") is not None
+        if fresh and run.get("desired") != logic.ON:
+            return None  # the next run clears the wait
         try:
             cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        seen = time.time() - data_age if data_age is not None else pending[1]
+        seen = time.time() - run["data_age"] if fresh else pending[1]
         return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
@@ -1211,13 +1218,17 @@ class Default(WorkerEntrypoint):
             # missing data never stands in for minutes nobody saw (see track_cooldown).
             seen = now - reading.data_age if reading.data_age is not None else now
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
-            tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age())
-            back_since = tracked[0]
+            tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
+            back_since = tracked[3]  # on this clock, like the switch-off time the messages compare
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
-            if tracked != pending:  # a new upload (about one write a minute while waiting)
-                await self.state_put(ON_PENDING_KEY, "|".join(str(float(value)) for value in tracked))
+            if tracked != pending:  # a new upload: about one write a minute while waiting
+                value = "|".join(str(float(part)) for part in tracked)
+                if pending is None or tracked[0] != pending[0]:
+                    await self.state_put(ON_PENDING_KEY, value)
+                else:  # only the count moved on: the Durable Object alone, no KV write each minute
+                    await self.plug().put_value(ON_PENDING_KEY, value, 0)
             gap = tracked[1] - pending[1] if pending else 0
             if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
