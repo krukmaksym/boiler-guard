@@ -200,6 +200,7 @@ class Reading(NamedTuple):
     grid_current: float | None = None  # A on the grid input, as Deye measures it
     battery_capacity_ah: float | None = None  # the battery's rated capacity
     battery_current: float | None = None  # A, negative while charging
+    uploaded: float | None = None  # the inverter's upload time (epoch s, its clock), when trusted
 
 
 def device_readings(
@@ -219,7 +220,8 @@ def device_readings(
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
-    device, data_age, problem = _fresh_device(data, sn, now, max_age_seconds)
+    device, uploaded, problem = _fresh_device(data, sn, now, max_age_seconds)
+    data_age = now - uploaded if uploaded is not None else None
     voltage = _reading(device, key)
     if problem is None and voltage is None:
         problem = ("no_value", f"no {key} value")
@@ -236,6 +238,7 @@ def device_readings(
         grid_current=_reading(device, grid_current_key),
         battery_capacity_ah=_reading(device, battery_capacity_key),
         battery_current=_reading(device, battery_current_key),
+        uploaded=uploaded if device is not None else None,
     )
 
 
@@ -254,8 +257,9 @@ def battery_amps(load_watts, battery_volts=None):
 
 
 def _fresh_device(data, sn, now, max_age_seconds):
-    """(the inverter's entry, data age in seconds, None) if the response is successful,
-    online and fresh, else (None, age or None, (code, detail)) saying why not."""
+    """(the inverter's entry, its upload time in epoch seconds, None) if the response is
+    successful, online and fresh, else (None, upload time or None, (code, detail)) saying
+    why not. The upload time is on the inverter's clock, as Deye reports it."""
     if not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
         code = deye_code(data)
@@ -271,16 +275,18 @@ def _fresh_device(data, sn, now, max_age_seconds):
         return None, None, ("offline", f"inverter offline (deviceState={device.get('deviceState')!r})")
 
     collected = device.get("collectionTime")
-    if not isinstance(collected, (int, float)) or isinstance(collected, bool):
+    # Not finite (json.loads accepts NaN and Infinity): every comparison below would pass
+    # NaN as fresh, and the cooldown would count NaN seconds.
+    if not isinstance(collected, (int, float)) or isinstance(collected, bool) or not math.isfinite(collected):
         return None, None, ("no_time", "no collectionTime")
     if collected > 1e12:  # milliseconds
         collected /= 1000
     age = now - collected
     if age > max_age_seconds:
-        return None, age, ("stale", f"last upload {age / 60:.0f} min ago")
+        return None, collected, ("stale", f"last upload {age / 60:.0f} min ago")
     if -age > max_age_seconds:  # beyond clock skew: it would count as fresh for good
         return None, None, ("clock", f"upload time {-age / 60:.0f} min in the future")
-    return device, age, None
+    return device, collected, None
 
 
 def _reading(device, key):
@@ -497,6 +503,24 @@ def track_cooldown(
         tracked = pending._replace(last=seen, counted=counted)
     left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
     return tracked, left
+
+
+def blind_threshold_due(blind_for, thresholds, forced=0, slack=5):
+    """True when a run without data could cross one of `thresholds` (seconds without a
+    trustworthy reading; 0 or None: unused) not yet passed (`forced`, from
+    blind_threshold_passed): that run asks Deye even during a limit pause, so the alert or
+    fail-safe fires only when Deye really is still silent. Unlike a fixed window this
+    still holds when the cron skips or delays the run at the threshold. `slack` allows
+    for a run that starts a little early. blind_for: None when not blind."""
+    if blind_for is None:
+        return False
+    return any(t and forced < t <= blind_for + slack for t in thresholds)
+
+
+def blind_threshold_passed(blind_for, thresholds, forced=0):
+    """The highest of `thresholds` that blind_for has reached (at least `forced`): those
+    have fired (or found Deye back), so later runs need not ask Deye during a pause."""
+    return max([forced] + [t for t in thresholds if t and blind_for >= t])
 
 
 def plug_state(data, channel=0):

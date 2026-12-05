@@ -422,7 +422,8 @@ class VoltageCooldownTest(EntryTestCase):
         worker = await self.low_voltage_off()
         await self.fill(worker, 230.0, 1, 10)
         self.at(worker, 230.0, 11.5)  # an upload at 11 min: the wait is over, the next run switches on
-        snapshot = await worker.status_snapshot({"voltage": 230.0, "desired": logic.ON, "data_age": 30})
+        upload = 1_800_000_000.0 + 11 * 60
+        snapshot = await worker.status_snapshot({"voltage": 230.0, "desired": logic.ON, "uploaded": upload})
         self.assertEqual(snapshot["wait_seconds"], 0)
 
     async def test_a_voltage_dip_during_the_wait_is_silent(self):
@@ -563,23 +564,40 @@ class VoltageCooldownTest(EntryTestCase):
         outbox = []
         for minute in range(1, 12):  # every reading 5 minutes late
             self.now = 1_800_000_000.0 + minute * 60
-            worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=300))
+            late = logic.Reading(230.0, data_age=300, uploaded=self.now - 300)
+            worker.deye_reading = mock.AsyncMock(return_value=late)
             await worker.check({}, outbox, {})
         self.assertEqual(self.switched, [logic.OFF, logic.ON])
         # Back in range on arrival at minute 1, on at minute 11: 10 min, not 15.
         self.assertIn("стабільна вже 10 хв", [m for m in outbox if m][-1])
 
-    async def test_an_upload_time_ahead_of_this_clock_counts_nothing(self):
-        worker = await self.low_voltage_off()
-        await self.fill(worker, 230.0, 1, 2)
-        self.at(worker, 230.0, 3)
-        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=-400))
+    async def upload_at(self, worker, minute, upload):
+        """A run at `minute` served an in-range upload made at `upload` (epoch s)."""
+        self.now = 1_800_000_000.0 + minute * 60
+        reading = logic.Reading(230.0, data_age=self.now - upload, uploaded=upload)
+        worker.deye_reading = mock.AsyncMock(return_value=reading)
         await worker.check({}, [], {})
-        self.assertEqual(
-            logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[1:3], (1_800_000_120, 60)
-        )
-        await self.fill(worker, 230.0, 4, 4)  # the next normal upload counts: 120 s on, one step
-        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[2], 150)
+
+    async def test_a_logger_clock_ahead_of_this_one_still_counts(self):
+        # Uploads stamped 2 min ahead and served 40 s late: every data age is -80 s.
+        worker = await self.low_voltage_off()
+        for minute in range(1, 12):
+            await self.upload_at(worker, minute, 1_800_000_000.0 + minute * 60 + 80)
+        self.assertEqual(self.switched, [logic.OFF, logic.ON])  # 10 uploads 60 s apart: 600 s
+
+    async def test_an_upload_time_glitch_counts_at_most_one_step(self):
+        worker = await self.low_voltage_off()
+        base = 1_800_000_000.0
+        for minute in (1, 2):
+            await self.upload_at(worker, minute, base + minute * 60)
+        await self.upload_at(worker, 3, base + 3 * 60 + 300)  # stamped 300 s ahead
+        pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual(pending.counted, 60 + logic.COOLDOWN_COUNTED_STEP_SECONDS)
+        await self.upload_at(worker, 4, base + 4 * 60)  # real uploads behind it add nothing
+        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]), pending)
+        # A jump past MAX_DATA_AGE_SECONDS from the last upload restarts the count instead.
+        await self.upload_at(worker, 5, base + 3 * 60 + 300 + 500)
+        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]).counted, 0)
 
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
@@ -608,14 +626,14 @@ class VoltageCooldownTest(EntryTestCase):
         snapshot = await worker.status_snapshot({"voltage": 230.0})
         self.assertEqual(snapshot["wait_seconds"], 7 * 60)  # no reading this run: uploads seen so far
         in_range = {"voltage": 230.0, "desired": logic.ON}
-        snapshot = await worker.status_snapshot({**in_range, "data_age": 0})
+        snapshot = await worker.status_snapshot({**in_range, "uploaded": self.now})
         self.assertEqual(snapshot["wait_seconds"], 6.5 * 60)  # this run's newer upload counts too
-        snapshot = await worker.status_snapshot({**in_range, "data_age": 120})
+        snapshot = await worker.status_snapshot({**in_range, "uploaded": self.now - 120})
         self.assertEqual(snapshot["wait_seconds"], 7 * 60)  # an older one adds nothing
-        stale = {"voltage": None, "data_age": 0, "problem": ("stale", "x")}
+        stale = {"voltage": None, "data_age": 0, "uploaded": None, "problem": ("stale", "x")}
         snapshot = await worker.status_snapshot(stale)
         self.assertEqual(snapshot["wait_seconds"], 7 * 60)  # an untrusted reading adds nothing
-        dead_band = {"voltage": 207.0, "desired": logic.OFF, "data_age": 0}
+        dead_band = {"voltage": 207.0, "desired": logic.OFF, "uploaded": self.now}
         snapshot = await worker.status_snapshot(dead_band)
         self.assertIsNone(snapshot["wait_seconds"])  # the next run ends the wait
 
@@ -1066,7 +1084,8 @@ class BlindFailSafeTest(EntryTestCase):
         """Runs once a minute over `runs`; uploaded(at) is the upload each one is served."""
         for at in runs:
             age = at - uploaded(at)
-            worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=age))
+            reading = logic.Reading(230.0, data_age=age, uploaded=uploaded(at))
+            worker.deye_reading = mock.AsyncMock(return_value=reading)
             await self.run_at(worker, state, at)
 
     async def test_data_back_in_range_switches_on_after_the_cooldown(self):
@@ -1109,7 +1128,8 @@ class BlindFailSafeTest(EntryTestCase):
     async def uploads_messages(self, worker, state, runs):
         messages = []
         for at in runs:
-            worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=60))
+            reading = logic.Reading(230.0, data_age=60, uploaded=at - 60)
+            worker.deye_reading = mock.AsyncMock(return_value=reading)
             messages += await self.run_at(worker, state, at)
         return messages
 
@@ -1302,6 +1322,106 @@ class DeyeLimitTest(EntryTestCase):
         await self.reading_at(worker, 1000)
         await self.reading_at(worker, 1060)
         self.assertEqual(latest.await_count, 1)
+
+    async def test_a_forced_call_ignores_the_data_pause(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
+        worker = self.limited_worker(latest)
+        await self.reading_at(worker, 1000)  # count 1, paused until 1120
+        with mock.patch.object(entry.time, "time", return_value=1060):
+            await worker.deye_reading(SECRETS, force=True)
+        self.assertEqual(latest.await_count, 2)
+
+    async def test_a_forced_call_logs_in_during_a_limit_pause_only(self):
+        worker = self.worker()
+        del worker.deye_reading
+        worker.deye_post = mock.AsyncMock(return_value=(200, {"success": False, "code": "2101045"}))
+        await self.reading_at(worker, 1000)  # login refused for a limit: logins paused 240 s
+        with mock.patch.object(entry.time, "time", return_value=1130):  # data pause over
+            await worker.deye_reading(SECRETS, force=True)
+        self.assertEqual(worker.deye_post.await_count, 2)
+        worker.deye_post.return_value = (200, {"success": False, "msg": "bad password"})
+        with mock.patch.object(entry.time, "time", return_value=1500):
+            await worker.deye_reading(SECRETS)  # a 15-minute pause for bad credentials
+        with mock.patch.object(entry.time, "time", return_value=1560):
+            reading = await worker.deye_reading(SECRETS, force=True)
+        self.assertEqual(worker.deye_post.await_count, 3)  # never forced: account lockout
+        self.assertEqual(reading.problem[0], "unreachable")
+
+    async def test_check_forces_the_call_that_would_fire_the_alert(self):
+        worker = self.worker()
+        cases = ((240, 0, False), (298, 0, True), (420, 0, True), (420, 300, False), (897, 300, True))
+        for blind_for, forced, expected in cases:
+            worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("limit", "x")))
+            state = {"blind_since": 10_000.0 - blind_for, "blind_forced": forced}
+            with mock.patch.object(entry.time, "time", return_value=10_000.0):
+                await worker.check(state, [], {})
+            self.assertEqual(worker.deye_reading.call_args.kwargs["force"], expected, blind_for)
+            self.assertEqual(state["blind_forced"], max(forced, 300 if blind_for >= 300 else 0))
+
+    async def test_a_forced_login_is_logged(self):
+        worker = self.worker()
+        login = {"success": True, "accessToken": "t", "expiresIn": "60"}
+        worker.deye_post = mock.AsyncMock(return_value=(200, login))
+        with mock.patch.object(entry.time, "time", return_value=1000):
+            await worker.back_off_login("limit")
+        with mock.patch.object(entry, "log") as logged:
+            self.assertEqual(await worker.deye_token(SECRETS, force=True), "t")
+        self.assertIn("logging in anyway", logged.call_args_list[0].args[0])
+
+    async def minutes_of_limits(self, refused, stale_until, skipped=(), minutes=17):
+        """Runs check() each minute (+0.5 s) from T0 with the real deye_reading: Deye's
+        data is stale until T0 + stale_until, and data calls at the `refused` offsets get
+        a limit refusal. Returns the alerts sent and whether the boiler was switched off."""
+        t0 = 1_800_000_000.0
+        clock = [t0]
+        worker = self.worker({entry.TOKEN_KEY: "cached", entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        worker.env.MAX_DATA_AGE_SECONDS = "420"
+        worker.env.BLIND_OFF_SECONDS = "900"
+        del worker.deye_reading
+
+        async def latest(secrets, force=False):
+            at = clock[0] - t0
+            if any(abs(at - r) < 1 for r in refused):
+                raise logic.DeyeLimitError("refused")
+            uploaded = clock[0] - (1000 if at < stale_until else 30)
+            return {
+                "success": True,
+                "deviceDataList": [
+                    {
+                        "deviceSn": SECRETS["INVERTER_SN"],
+                        "deviceState": 1,
+                        "collectionTime": int(uploaded),
+                        "dataList": [{"key": "GridVoltageL1L2", "value": "230"}],
+                    }
+                ],
+            }
+
+        worker.deye_latest = latest
+        state, alerts = {}, []
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            for minute in range(minutes):
+                if minute * 60 in skipped:
+                    continue
+                clock[0] = t0 + minute * 60 + 0.5
+                outbox = []
+                with mock.patch.object(entry.time, "time", lambda: clock[0]):
+                    await worker.check(state, outbox, {})
+                alerts += [m for m in outbox if m]
+        return alerts, logic.OFF in self.switched
+
+    async def test_back_to_back_limits_raise_no_alert_once_deye_is_back(self):
+        # Stale data from T0, refusals at +60 and +180 (a pause until +420), fresh data after.
+        alerts, off = await self.minutes_of_limits(refused=(60.5, 180.5), stale_until=181)
+        self.assertEqual((alerts, off), ([], False))
+
+    async def test_a_skipped_run_at_the_alert_still_gets_a_forced_call(self):
+        alerts, off = await self.minutes_of_limits(refused=(60.5, 180.5), stale_until=181, skipped=(300,))
+        self.assertEqual((alerts, off), ([], False))
+
+    async def test_a_silent_deye_still_alerts_and_fails_safe(self):
+        alerts, off = await self.minutes_of_limits(refused=(60.5, 180.5), stale_until=10_000)
+        self.assertEqual(len(alerts), 2)  # the 5-minute "no data" alert, then the fail-safe notice
+        self.assertTrue(off)  # and the fail-safe after BLIND_OFF_SECONDS
 
     async def test_status_says_why_there_is_no_data(self):
         worker = self.worker()

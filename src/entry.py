@@ -60,7 +60,8 @@ MEMO = {}
 DESIRED_KEY = "state:desired"
 HELD_ON = logic.HELD_ON  # saved values of DESIRED_KEY besides "on"/"off": see logic.plan
 COOLDOWN_OFF = logic.COOLDOWN_OFF
-ON_PENDING_KEY = "state:on_pending"  # "first|last" in-range upload times while waiting (COOLDOWN_OFF only)
+# The cooldown's wait, "first|last|counted|arrived|counting" (see logic.parse_pending).
+ON_PENDING_KEY = "state:on_pending"
 MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = automatic
 # Set for a few minutes after the admin presses ⛔: the cron then checks the plug really
 # stayed off (a switch-on racing the press, or reading a not-yet-visible mode from KV,
@@ -534,7 +535,9 @@ class Default(WorkerEntrypoint):
             headers["Authorization"] = f"bearer {token}"
         return await http_json(url, method="POST", headers=headers, body=json.dumps(payload))
 
-    async def deye_token(self, secrets, refresh=False):
+    async def deye_token(self, secrets, refresh=False, force=False):
+        """force: log in even while logins are paused after a limit (never after bad
+        credentials, which risk an account lockout)."""
         if not refresh:
             try:
                 cached = await self.kv_get(TOKEN_KEY)
@@ -544,9 +547,11 @@ class Default(WorkerEntrypoint):
             if cached:
                 return cached
         backed_off = await self.login_backed_off()
-        if backed_off:
+        if backed_off and not (force and backed_off == "limit"):
             error = logic.DeyeLimitPause if backed_off == "limit" else logic.ApiError
             raise error("Deye login failed recently; backing off")
+        if backed_off:
+            log("Deye login paused after a limit: logging in anyway before the no-data alert or fail-safe")
         status, data = await self.deye_post(
             "/v1.0/account/token",
             {
@@ -592,10 +597,10 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             log(f"Deye login backoff not saved to KV: {type(exc).__name__}")
 
-    async def deye_latest(self, secrets):
+    async def deye_latest(self, secrets, force=False):
         payload = {"deviceList": [secrets["INVERTER_SN"]]}
         for refresh in (False, True):
-            token = await self.deye_token(secrets, refresh=refresh)
+            token = await self.deye_token(secrets, refresh=refresh, force=force)
             status, data = await self.deye_post("/v1.0/device/latest", payload, token=token)
             if logic.deye_limited(status, data):  # before the auth check, which guesses from msg
                 code = logic.deye_code(data)
@@ -607,13 +612,16 @@ class Default(WorkerEntrypoint):
         await self.back_off_login()
         return data
 
-    async def deye_reading(self, secrets):
+    async def deye_reading(self, secrets, force=False):
         """A logic.Reading from one Deye call (fetch_reading), or without any call while
-        a limit backoff lasts (problem "limit"); see fetch_reading for its fields."""
+        a limit backoff lasts (problem "limit"); see fetch_reading for its fields. force:
+        call Deye even during a limit pause (data calls and logins), see check()."""
         backoff = await self.limit_backoff()
         if backoff and backoff[1] - time.time() > 5:  # a cron run may start a little early
-            return logic.Reading(problem=("limit", "backing off after a Deye limit"))
-        reading = await self.fetch_reading(secrets)
+            if not force:
+                return logic.Reading(problem=("limit", "backing off after a Deye limit"))
+            log("Deye limit pause: asking anyway before the no-data alert or fail-safe")
+        reading = await self.fetch_reading(secrets, force=force)
         kind = reading.problem[0] if reading.problem else None
         if kind == "limit":
             # Every call that got here saw no pause, so each refusal counts once: runs
@@ -646,8 +654,9 @@ class Default(WorkerEntrypoint):
 
     async def set_limit_backoff(self, count):
         """Skip data calls after `count` refusals in a row (0: clear). Deye asks for a
-        backoff on limits. The cap must stay under notify.BLIND_AFTER_SECONDS (300 s) and
-        BLIND_OFF_SECONDS (900 s), so a recovered Deye is seen before either fires."""
+        backoff on limits. Back-to-back pauses can outlast notify.BLIND_AFTER_SECONDS and
+        BLIND_OFF_SECONDS, so check() asks Deye anyway on any run that could cross either
+        (logic.blind_threshold_due): a recovered Deye is seen before they fire."""
         if not count:
             MEMO.pop("limit_backoff", None)
             try:
@@ -664,11 +673,12 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             log(f"Deye limit backoff not saved to KV: {type(exc).__name__}")
 
-    async def fetch_reading(self, secrets):
+    async def fetch_reading(self, secrets, force=False):
         """A logic.Reading from one Deye call. Its voltage is None when Deye is
-        unavailable for any reason, and its problem is then (code, log detail)."""
+        unavailable for any reason, and its problem is then (code, log detail).
+        force: log in even during a login pause after a limit (see deye_token)."""
         try:
-            data = await self.deye_latest(secrets)
+            data = await self.deye_latest(secrets, force=force)
         except logic.DeyeLimitPause as exc:  # no Deye call: neither counted nor clearing the count
             return logic.Reading(problem=("limit_pause", type(exc).__name__))
         except logic.DeyeLimitError as exc:
@@ -973,14 +983,14 @@ class Default(WorkerEntrypoint):
         if pending is None:
             return None
         run = run or {}
-        fresh = run.get("voltage") is not None and run.get("data_age") is not None
+        fresh = run.get("voltage") is not None and run.get("uploaded") is not None
         if fresh and run.get("desired") != logic.ON:
             return None  # the next run clears the wait
         try:
             cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        seen = time.time() - run["data_age"] if fresh and run["data_age"] >= 0 else pending.last
+        seen = run["uploaded"] if fresh else pending.last
         return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
@@ -1178,7 +1188,12 @@ class Default(WorkerEntrypoint):
         cooldown = self.cooldown_seconds()
         blind_off = self.blind_off_seconds()
 
-        reading = await self.deye_reading(secrets)
+        # Limit pauses are short, but back to back they could outlast the "no data" alert
+        # or the fail-safe: the run that would cross either asks Deye regardless.
+        blind_limits = (notify.BLIND_AFTER_SECONDS, blind_off)
+        blind_for = time.time() - state["blind_since"] if "blind_since" in state else None
+        force = logic.blind_threshold_due(blind_for, blind_limits, state.get("blind_forced", 0))
+        reading = await self.deye_reading(secrets, force=force)
         run.update(reading._asdict())
         voltage, relay, problem = reading.voltage, reading.relay, reading.problem
         relay_state = logic.relay_open(relay)  # True: off grid, False: on grid, None: unknown
@@ -1191,6 +1206,9 @@ class Default(WorkerEntrypoint):
         outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
+            passed = logic.blind_threshold_passed(blind_for, blind_limits, state.get("blind_forced", 0))
+            if passed:
+                state["blind_forced"] = passed
             due = bool(blind_off) and blind_for >= blind_off
             log(
                 f"no trustworthy grid reading ({problem[1]}); "
@@ -1219,11 +1237,9 @@ class Default(WorkerEntrypoint):
             # The wait adds up the time Deye's uploads cover, not this clock's: late or
             # missing data never stands in for minutes nobody saw (see track_cooldown).
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
-            seen = now - reading.data_age if reading.data_age is not None else now
-            if reading.data_age is not None and reading.data_age < 0:
-                # An upload time ahead of this clock: counted as nothing new, so it can't push
-                # `last` ahead of the real uploads that follow.
-                seen = pending.last if pending else now
+            # Upload times are compared only with upload times, on the inverter's clock,
+            # so a logger clock running ahead of this one (negative data ages) still counts.
+            seen = reading.uploaded if reading.uploaded is not None else now
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
             back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
