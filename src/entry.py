@@ -60,7 +60,7 @@ MEMO = {}
 DESIRED_KEY = "state:desired"
 HELD_ON = logic.HELD_ON  # saved values of DESIRED_KEY besides "on"/"off": see logic.plan
 COOLDOWN_OFF = logic.COOLDOWN_OFF
-# The cooldown's wait, "first|last|counted|arrived|counting" (see logic.parse_pending).
+# The cooldown's wait, "first|last|counted|arrived|counting|suspect" (see logic.parse_pending).
 ON_PENDING_KEY = "state:on_pending"
 MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = automatic
 # Set for a few minutes after the admin presses ⛔: the cron then checks the plug really
@@ -1238,9 +1238,10 @@ class Default(WorkerEntrypoint):
             # missing data never stands in for minutes nobody saw (see track_cooldown).
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
             # Upload times are compared only with upload times, on the inverter's clock,
-            # so a logger clock running ahead of this one still counts. The same future
-            # stamp read again adds nothing, and a real upload behind it resumes the
-            # count instead of stalling until this clock catches up (see track_cooldown).
+            # so a logger clock running ahead of this one still counts. A jump far past
+            # the last trusted upload is held until the next one confirms it, and a re-read
+            # or older record adds nothing, so one glitched stamp can't move the wait and
+            # the uploads that fall back behind it still count (see track_cooldown).
             seen = reading.uploaded if reading.uploaded is not None else now
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
             back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off
@@ -1261,6 +1262,14 @@ class Default(WorkerEntrypoint):
                 log("wait saved by an older version: counting from this upload")
             elif tracked.first != pending.first:
                 log(f"no in-range upload for {gap:.0f}s; the wait starts again")
+            elif tracked.suspect != pending.suspect and tracked.suspect:
+                # A jump this big is only counted if the next upload keeps moving past it.
+                log(
+                    f"upload time jumped {tracked.suspect - tracked.last:.0f}s; "
+                    "waiting for the next upload to confirm it"
+                )
+            elif tracked.suspect != pending.suspect and pending.suspect and tracked.last < pending.suspect:
+                log(f"the upload time fell back {pending.suspect - pending.last:.0f}s; ignoring the jump")
             elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:
                 log(f"{gap:.0f}s between uploads; {logic.COOLDOWN_COUNTED_STEP_SECONDS}s of it counts")
             log(f"grid {voltage:.1f}V{age_text} back in range; switching on after {cooldown}s of it")

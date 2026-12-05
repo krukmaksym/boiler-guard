@@ -585,27 +585,50 @@ class VoltageCooldownTest(EntryTestCase):
             await self.upload_at(worker, minute, 1_800_000_000.0 + minute * 60 + 80)
         self.assertEqual(self.switched, [logic.OFF, logic.ON])  # 10 uploads 60 s apart: 600 s
 
-    async def test_an_upload_time_glitch_counts_at_most_one_step(self):
+    async def test_an_upload_time_glitch_is_dropped_when_the_uploads_fall_back(self):
         worker = await self.low_voltage_off()
         base = 1_800_000_000.0
         for minute in (1, 2):
             await self.upload_at(worker, minute, base + minute * 60)
-        await self.upload_at(worker, 3, base + 3 * 60 + 300)  # stamped 300 s ahead
+        with mock.patch.object(entry, "log") as logged:
+            await self.upload_at(worker, 3, base + 3 * 60 + 300)  # stamped 300 s ahead
+        self.assertIn(
+            "upload time jumped 360s; waiting for the next upload to confirm it",
+            [call.args[0] for call in logged.call_args_list],
+        )
         pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
-        self.assertEqual(pending.counted, 60 + logic.COOLDOWN_COUNTED_STEP_SECONDS)
-        # A real upload behind it resumes the count from there, not from the glitch.
-        await self.upload_at(worker, 4, base + 4 * 60)
-        recovered = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
-        self.assertEqual(recovered.counted, pending.counted)  # its own gap isn't counted
-        self.assertEqual(recovered.last, base + 4 * 60)
-        # A jump past MAX_DATA_AGE_SECONDS from the last upload restarts the count instead.
-        await self.upload_at(worker, 5, base + 3 * 60 + 300 + 500)
-        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]).counted, 0)
+        self.assertEqual((pending.last, pending.counted), (base + 120, 60.0))
+        self.assertEqual(pending.suspect, base + 3 * 60 + 300)  # held, not counted yet
+        # The next real upload is behind it, so it was a glitch: the count goes on from
+        # the trusted uploads, not from the glitch or an upload already counted.
+        with mock.patch.object(entry, "log") as logged:
+            await self.upload_at(worker, 4, base + 4 * 60)
+        self.assertIn(
+            "the upload time fell back 360s; ignoring the jump",
+            [call.args[0] for call in logged.call_args_list],
+        )
+        dropped = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual(
+            (dropped.last, dropped.counted, dropped.suspect),
+            (base + 240, 60.0 + logic.COOLDOWN_COUNTED_STEP_SECONDS, 0.0),
+        )
+        # A real jump past MAX_DATA_AGE_SECONDS starts the count again, but only once the
+        # next upload confirms the stream kept moving.
+        far = base + 3 * 60 + 300 + 500
+        await self.upload_at(worker, 5, far)
+        self.assertEqual(
+            logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]).counted, dropped.counted
+        )
+        await self.upload_at(worker, 6, far + 60)
+        restarted = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual((restarted.first, restarted.last, restarted.counted), (far + 60, far + 60, 0.0))
 
     async def test_a_future_stamped_upload_does_not_stall_the_wait(self):
-        """Deye's own clock can glitch within MAX_DATA_AGE_SECONDS; a real upload behind
-        the glitched stamp resumes the count instead of waiting for this clock to catch up."""
+        """Deye's own clock can glitch within MAX_DATA_AGE_SECONDS; the uploads fall back
+        behind the glitched stamp, so it is dropped and the count goes on instead of
+        waiting for this clock to catch up."""
         worker = await self.low_voltage_off()
+        worker.env.VOLTAGE_COOLDOWN_SECONDS = "300"
         del worker.deye_reading  # the real Deye path
         base = 1_800_000_000.0
 
@@ -624,9 +647,13 @@ class VoltageCooldownTest(EntryTestCase):
             }
 
         worker.deye_latest = latest
+        switched_at = None
         for minute in range(1, 13):
             self.now = base + minute * 60
             await worker.check({}, [], {})
+            if switched_at is None and logic.ON in self.switched:
+                switched_at = minute
+        self.assertEqual(switched_at, 7)  # one run to drop the glitch, not a stall
         self.assertEqual(self.switched, [logic.OFF, logic.ON])
 
     async def test_reading_the_same_future_stamp_again_does_not_satisfy_the_wait(self):
@@ -657,7 +684,38 @@ class VoltageCooldownTest(EntryTestCase):
             await worker.check({}, [], {})
         self.assertEqual(self.switched, [logic.OFF])  # one reading can't complete the wait
         pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
-        self.assertEqual(pending.counted, 60 + logic.COOLDOWN_COUNTED_STEP_SECONDS)
+        self.assertEqual((pending.last, pending.counted), (base + 90, 60.0))
+        self.assertEqual(pending.suspect, glitched)
+
+    async def test_a_glitch_and_an_old_upload_never_satisfy_the_wait(self):
+        """Deye can alternate a stamped-ahead record with one it already served; neither
+        is a new upload, so the wait must not move."""
+        worker = await self.low_voltage_off()
+        base = 1_800_000_000.0
+        await self.upload_at(worker, 1, base + 60)  # the wait starts on a real upload
+        for minute in range(2, 20):
+            await self.upload_at(worker, minute, base + 480)  # stamped well ahead
+            await self.upload_at(worker, minute, base + 60)  # already counted
+        self.assertEqual(self.switched, [logic.OFF])
+        pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual((pending.last, pending.counted, pending.suspect), (base + 60, 0.0, 0.0))
+
+    async def test_a_glitch_hidden_by_late_data_does_not_stall_the_wait(self):
+        """Deye's data runs ~330 s late, so a stamp 300 s ahead is still behind this clock
+        and the next real upload is behind it; the wait must go on, not stall."""
+        worker = await self.low_voltage_off()
+        worker.env.VOLTAGE_COOLDOWN_SECONDS = "300"
+        base = 1_800_000_000.0
+        switched_at = None
+        for minute in range(1, 11):
+            stamp = base + minute * 60 - 330
+            if minute == 3:
+                stamp += 300  # still 30 s behind the Worker clock
+            await self.upload_at(worker, minute, stamp)
+            if switched_at is None and logic.ON in self.switched:
+                switched_at = minute
+        self.assertEqual(switched_at, 7)  # the glitch costs one run, not the ~280 s stall
+        self.assertEqual(self.switched, [logic.OFF, logic.ON])
 
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
@@ -1166,11 +1224,15 @@ class BlindFailSafeTest(EntryTestCase):
     async def test_the_cooldown_counts_only_what_uploads_cover(self):
         worker, state = await self.switched_off_blind()  # a 10-minute cooldown here
         await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4240.0|300.0|4000.0|4000.0")
+        self.assertEqual(
+            worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4240.0|300.0|4000.0|4000.0|0.0"
+        )
         # As on 2026-12-05 10:10-10:13: the same upload served for 3 runs, then a jump.
         await self.uploads(worker, state, range(4360, 4481, 60), lambda at: 4240)
-        await self.uploads(worker, state, [4540], lambda at: 4480)  # 240 s on: 90 s counts
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4480.0|390.0|4000.0|4000.0")
+        await self.uploads(worker, state, [4540], lambda at: 4480)  # 240 s on: held for a run
+        self.assertEqual(
+            worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4240.0|300.0|4000.0|4000.0|4480.0"
+        )
         await self.uploads(worker, state, range(4600, 4721, 60), lambda at: at - 60)  # 570 s
         self.assertEqual(self.switched, [])
         await self.uploads(worker, state, [4780], lambda at: at - 60)  # 630 s
@@ -1179,11 +1241,11 @@ class BlindFailSafeTest(EntryTestCase):
     async def test_stable_for_counts_from_a_restart(self):
         worker, state = await self.switched_off_blind()  # a 10-minute cooldown
         await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
-        await self.uploads(worker, state, range(4800, 5341, 60), lambda at: at - 60)  # restart at 4800
+        await self.uploads(worker, state, range(4800, 5341, 60), lambda at: at - 60)  # restart at 4860
         self.assertEqual(self.switched, [])
-        on = await self.uploads_messages(worker, state, [5400])  # uploads 4740..5340: 600 s
+        on = await self.uploads_messages(worker, state, [5400, 5460])  # 4860..5400: 540 s, then 600
         self.assertEqual(self.switched, [logic.ON])
-        self.assertIn("стабільна вже 10 хв", on[-1])  # from 4800, not from 4000 (23 min)
+        self.assertIn("стабільна вже 10 хв", on[-1])  # from 4860, not from 4000 (23 min)
 
     async def uploads_messages(self, worker, state, runs):
         messages = []
@@ -1197,7 +1259,13 @@ class BlindFailSafeTest(EntryTestCase):
         worker, state = await self.switched_off_blind()
         await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
         await self.uploads(worker, state, [4800], lambda at: 4700)  # 460 s: over MAX_DATA_AGE
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "4700.0|4700.0|0.0|4000.0|4800.0")
+        self.assertEqual(
+            worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4240.0|300.0|4000.0|4000.0|4700.0"
+        )
+        await self.uploads(worker, state, [4860], lambda at: 4760)  # the next upload confirms it
+        self.assertEqual(
+            worker.plug_data[entry.ON_PENDING_KEY], "4760.0|4760.0|0.0|4000.0|4860.0|0.0"
+        )
 
     async def test_data_back_without_grid_is_told_as_the_outage_it_is(self):
         worker, state = await self.switched_off_blind()

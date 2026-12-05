@@ -241,40 +241,52 @@ class CooldownTest(unittest.TestCase):
 
     def test_parse_pending(self):
         parse = logic.parse_pending
-        self.assertEqual(parse("100.5|160|45|130|140"), (100.5, 160.0, 45.0, 130.0, 140.0))
-        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0))
-        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0))
-        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5|6"):
+        self.assertEqual(
+            parse("100.5|160|45|130|140|170"), (100.5, 160.0, 45.0, 130.0, 140.0, 170.0)
+        )
+        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0, 0.0))
+        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0, 0.0))
+        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5|6|7"):
             self.assertIsNone(parse(bad))
 
     def test_a_wait_saved_by_main_keeps_its_arrival_and_counts_from_the_next_upload(self):
         pending = logic.parse_pending("100")  # main's plain Worker-clock start
         self.assertEqual(pending[3], 100.0)
         # An upload from before that time (data running late) starts the count, not a stall.
-        self.assertEqual(logic.track_cooldown(pending, 40, 300, 420, 130), ((40, 40, 0.0, 100.0, 130), 300))
+        self.assertEqual(
+            logic.track_cooldown(pending, 40, 300, 420, 130), (logic.Pending(40, 40, 0.0, 100.0, 130), 300)
+        )
         self.assertEqual(logic.track_cooldown(pending, -math.inf, 300, 420)[1], 300)  # /status, no reading
 
     def test_track_cooldown_counts_the_time_uploads_cover(self):
         track = logic.track_cooldown
-        self.assertEqual(track(None, NOW - 70, 300, 420, NOW), ((NOW - 70, NOW - 70, 0.0, NOW, NOW), 300))
+        self.assertEqual(
+            track(None, NOW - 70, 300, 420, NOW), (logic.Pending(NOW - 70, NOW - 70, 0.0, NOW, NOW), 300)
+        )
         moved = track(logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9), NOW + 130, 300, 420, NOW + 999)
-        self.assertEqual(moved, ((NOW, NOW + 130, 130.0, NOW + 9, NOW + 9), 170))  # arrival kept
+        self.assertEqual(moved, (logic.Pending(NOW, NOW + 130, 130.0, NOW + 9, NOW + 9), 170))  # arrival kept
         self.assertEqual(track(logic.Pending(NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
         self.assertEqual(track(None, NOW, 0, 420)[1], 0)
 
     def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
         track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
         pending = logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
-        # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. Only `step` counts.
-        skipped = ((NOW, NOW + 300, 60.0 + step, NOW + 9, NOW + 9), 150)
-        self.assertEqual(track(pending, NOW + 300, 300, 420), skipped)
+        # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. A jump that big is
+        # held for one run, then counted as one step once the next upload moves on.
+        held, left = track(pending, NOW + 300, 300, 420)
+        self.assertEqual((held.last, held.counted, held.suspect, left), (NOW + 60, 60.0, NOW + 300, 240))
+        confirmed, left = track(held, NOW + 360, 300, 420)
+        self.assertEqual(
+            (confirmed.last, confirmed.counted, confirmed.suspect, left),
+            (NOW + 360, 60.0 + step + 60, 0.0, 90),
+        )
         # Longer than MAX_DATA_AGE_SECONDS without an upload: the count starts again. The
         # grid didn't go away, so the arrival stays; "stable for" counts from the restart.
         late = NOW + 481
-        self.assertEqual(
-            track(pending, late, 300, 420, late + 70), ((late, late, 0.0, NOW + 9, late + 70), 300)
-        )
-        self.assertEqual(track(pending, NOW + 480, 300, 420)[0][0], NOW)  # just within
+        held = track(pending, late, 300, 420, late)[0]
+        self.assertEqual((held.last, held.counted, held.suspect), (NOW + 60, 60.0, late))
+        restarted = track(held, late + 70, 300, 420, late + 140)[0]
+        self.assertEqual(restarted, logic.Pending(late + 70, late + 70, 0.0, NOW + 9, late + 140))
 
     def test_the_same_or_an_older_upload_adds_nothing(self):
         pending = logic.Pending(NOW, NOW + 120, 120.0, NOW, NOW)
@@ -284,18 +296,41 @@ class CooldownTest(unittest.TestCase):
     def test_the_same_future_stamp_read_again_adds_nothing(self):
         """One glitched upload ahead of the Worker clock must not look new on every run:
         otherwise a single reading could satisfy the whole cooldown."""
-        pending = logic.Pending(NOW, NOW + 300, 60.0, NOW, NOW)
-        for minute in range(1, 15):
-            tracked, left = logic.track_cooldown(pending, NOW + 300, 300, 420, NOW + minute * 60)
-            self.assertEqual((tracked, left), (pending, 240), minute)
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW, NOW)
+        glitched = NOW + 480
+        held, left = logic.track_cooldown(pending, glitched, 300, 420, NOW + 180)
+        self.assertEqual((held.last, held.counted, held.suspect, left), (NOW + 60, 60.0, glitched, 240))
+        for minute in range(4, 16):
+            tracked, left = logic.track_cooldown(held, glitched, 300, 420, NOW + minute * 60)
+            self.assertEqual((tracked.last, tracked.counted, left), (NOW + 60, 60.0, 240), minute)
 
-    def test_a_real_upload_behind_a_future_stamp_resumes_the_count(self):
-        glitched = logic.Pending(NOW, NOW + 300, 60.0, NOW, NOW)
-        recovered, left = logic.track_cooldown(glitched, NOW + 150, 300, 420, NOW + 180)
-        self.assertEqual(recovered, glitched._replace(last=NOW + 150))
-        self.assertEqual(left, 240)  # the gap the glitch may have hidden isn't counted
-        tracked, _ = logic.track_cooldown(recovered, NOW + 210, 300, 420, NOW + 240)
-        self.assertEqual(tracked.counted, 120.0)
+    def test_a_glitch_is_dropped_when_the_uploads_fall_back(self):
+        glitched = logic.Pending(NOW, NOW + 120, 60.0, NOW, NOW)
+        held, left = logic.track_cooldown(glitched, NOW + 480, 300, 420, NOW + 180)
+        self.assertEqual((held.last, held.counted, held.suspect, left), (NOW + 120, 60.0, NOW + 480, 240))
+        # The next real upload is behind the glitch: it is dropped, and the count goes on
+        # from the trusted uploads, not from the glitch or an upload already counted.
+        dropped, left = logic.track_cooldown(held, NOW + 180, 300, 420, NOW + 240)
+        self.assertEqual((dropped.last, dropped.counted, dropped.suspect, left), (NOW + 180, 120.0, 0.0, 180))
+
+    def test_a_glitch_and_an_already_counted_upload_never_finish_the_wait(self):
+        """Deye can alternate a stamped-ahead record with an old one it has served before;
+        neither is a new upload, so the wait must not move."""
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW, NOW)
+        glitched, old = NOW + 480, NOW + 60
+        for minute in range(1, 20):
+            pending = logic.track_cooldown(pending, glitched, 300, 420, NOW + minute * 60)[0]
+            pending = logic.track_cooldown(pending, old, 300, 420, NOW + minute * 60)[0]
+            self.assertEqual((pending.last, pending.counted), (NOW + 60, 60.0), minute)
+
+    def test_a_stamp_far_ahead_is_not_a_long_gap(self):
+        """A stamp far enough ahead to look like more than MAX_DATA_AGE_SECONDS must not
+        start the count again: the next upload shows whether the jump was real."""
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW, NOW)
+        held, left = logic.track_cooldown(pending, NOW + 600, 300, 420, NOW + 120)
+        self.assertEqual((held.first, held.counted, held.suspect, left), (NOW, 60.0, NOW + 600, 240))
+        dropped = logic.track_cooldown(held, NOW + 120, 300, 420, NOW + 180)[0]
+        self.assertEqual((dropped.first, dropped.counted, dropped.suspect), (NOW, 120.0, 0.0))
 
     def test_parse_time(self):
         self.assertEqual(logic.parse_time("1800000000.5"), 1800000000.5)
