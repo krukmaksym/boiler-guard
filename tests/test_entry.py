@@ -776,8 +776,8 @@ class DurationsTest(EntryTestCase):
         self.at(worker, 230.0, 0)
         await worker.check({}, [], {})  # the cron switches it on
         self.assertEqual(self.switched, [logic.ON])
-        # 2 h later: it heated for 1 h 30 min in total (2505 Wh at 1670 W, 230 V), idle now
-        self.energy, self.power = 5000.0 + 2505.0, 0.0
+        # 2 h later: it heated for 1 h 30 min in total (2700 Wh at 1800 W, 230 V), idle now
+        self.energy, self.power = 5000.0 + 2700.0, 0.0
         self.at(worker, 230.0, 120)
         text = await self.status(worker)
         self.assertIn("🔥 Бойлер увімкнений 2 год, з них нагрівав воду 1 год 30 хв", text)
@@ -788,7 +788,7 @@ class DurationsTest(EntryTestCase):
         self.energy = 0.0
         self.at(worker, 230.0, 0)
         await worker.check({}, [], {})
-        watts_at_207 = 1670.0 * (207 / 230) ** 2  # ≈ 1353 W, as seen on 2026-11-08 (1366 W)
+        watts_at_207 = 1800.0 * (207 / 230) ** 2  # ≈ 1458 W
         self.energy, self.power = watts_at_207, 0.0  # one hour's worth at 207 V
         self.at(worker, 207.0, 90)
         self.assertIn("з них нагрівав воду 1 год\n", await self.status(worker))

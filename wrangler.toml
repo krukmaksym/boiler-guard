@@ -46,22 +46,22 @@ BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
 # The inverter's "Shutdown" charge (whole %): /status's time while discharging off grid
 # is until this (on grid Deye stops at its higher "Low Batt").
 BATTERY_EMPTY_PERCENT = "10"
-# The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
-# heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
-# live reading is used). 1656 W was measured at 229 V.
-BOILER_WATTS = "1670"
+# The boiler's heating power (W) at 230 V: its rated 1800 W, the most it can draw (it
+# usually draws a little less), for /status's heating
+# time while it isn't heating right now (scaled by the grid voltage squared; while it is
+# heating, Shelly's live reading is used).
+BOILER_WATTS = "1800"
 GRID_RELAY_KEY = "GridRelayStatus"  # "Pull-in" on grid, "Break" off grid (boiler off)
 # The four voltage thresholds are required: the code has no fallback for them.
 # The gap between ON_VOLTAGE and OFF_VOLTAGE must exceed the drop the boiler's own
 # load causes on this weak grid (11-13 V measured on 2026-11-05/06), or switching on
 # pulls the voltage under OFF_VOLTAGE within minutes and the boiler cycles. 10 V here,
-# the owner's choice (2026-12-02: the grid sat below 210 V for hours): on a grid of
-# 205-208 V the boiler may switch off again right after switching on; the cooldown
-# keeps such retries 10+ min apart.
-# OFF_VOLTAGE 195 stays 15 V above the inverter's own cut-off ("Grid V Low (Normal)",
-# 180 V) and 10 V above the house voltage relay (~185 V).
-ON_VOLTAGE = "205"
-OFF_VOLTAGE = "195"
+# the owner's choice: on a grid of 210-213 V the boiler may switch off again right
+# after switching on; the cooldown keeps such retries 5+ min apart.
+# OFF_VOLTAGE 200 stays 20 V above the inverter's own cut-off ("Grid V Low (Normal)",
+# 180 V) and 15 V above the house voltage relay (~185 V).
+ON_VOLTAGE = "210"
+OFF_VOLTAGE = "200"
 # The inverter's grid limits: above HIGH_OFF_VOLTAGE ("Grid V High (Normal)") it opens
 # its grid relay, and reconnects only at HIGH_ON_VOLTAGE ("Grid V High (Reconnect)") or
 # below; the boiler follows. OFF_VOLTAGE/ON_VOLTAGE are stricter than its low limits.
@@ -69,10 +69,12 @@ HIGH_ON_VOLTAGE = "255"
 HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
-VOLTAGE_COOLDOWN_SECONDS = "600"
-# Readings older than this are not trusted. Deye Cloud's collectionTime has run 4-5 min
-# behind since Dec 2026 (the logger still uploads), so 3 min rejected every reading.
-MAX_DATA_AGE_SECONDS = "480"
+VOLTAGE_COOLDOWN_SECONDS = "300"
+# Readings older than this are not trusted. The logger normally uploads about every 70 s
+# (readings 45-110 s old), but on 2026-12-05 Deye Cloud served readings 4-5 min old for
+# hours, and the old 180 s limit rejected every one. 600 s rides out such delays; it must
+# stay under BLIND_OFF_SECONDS.
+MAX_DATA_AGE_SECONDS = "600"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
@@ -133,10 +135,11 @@ BATTERY_CURRENT_KEY = "BatteryCurrent"  # A, negative while charging
 # The inverter's "Shutdown" charge (whole %): /status's time while discharging off grid
 # is until this (on grid Deye stops at its higher "Low Batt").
 BATTERY_EMPTY_PERCENT = "10"
-# The boiler's heating power (W) at 230 V, for /status's heating time while it isn't
-# heating right now (scaled by the grid voltage squared; while it is heating, Shelly's
-# live reading is used). 1656 W was measured at 229 V.
-BOILER_WATTS = "1670"
+# The boiler's heating power (W) at 230 V: its rated 1800 W, the most it can draw (it
+# usually draws a little less), for /status's heating
+# time while it isn't heating right now (scaled by the grid voltage squared; while it is
+# heating, Shelly's live reading is used).
+BOILER_WATTS = "1800"
 GRID_RELAY_KEY = "GridRelayStatus"  # "Pull-in" on grid, "Break" off grid (boiler off)
 # The four voltage thresholds are required: the code has no fallback for them.
 # The gap between ON_VOLTAGE and OFF_VOLTAGE must exceed the drop the boiler's own
@@ -157,9 +160,11 @@ HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
 VOLTAGE_COOLDOWN_SECONDS = "600"
-# Readings older than this are not trusted. Deye Cloud's collectionTime has run 4-5 min
-# behind since Dec 2026 (the logger still uploads), so 3 min rejected every reading.
-MAX_DATA_AGE_SECONDS = "480"
+# Readings older than this are not trusted. The logger normally uploads about every 70 s
+# (readings 45-110 s old), but on 2026-12-05 Deye Cloud served readings 4-5 min old for
+# hours, and the old 180 s limit rejected every one. 600 s rides out such delays; it must
+# stay under BLIND_OFF_SECONDS.
+MAX_DATA_AGE_SECONDS = "600"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).

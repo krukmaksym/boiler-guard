@@ -125,7 +125,7 @@ READ_BACK_KEYS = frozenset({DESIRED_KEY, MODE_KEY})
 # For /status durations: since when the grid, the battery and the boiler have been in
 # their current state (logic.track). Display only, so it's not mirrored to KV.
 TIMELINE_KEY = "state:timeline"
-BOILER_WATTS = "1670"  # heating power at 230 V, when Shelly isn't reporting it right now
+BOILER_WATTS = "1800"  # heating power at 230 V (rated), when Shelly isn't reporting it right now
 BATTERY_EMPTY_PERCENT = "10"  # the inverter's "Shutdown" charge, when BATTERY_EMPTY_PERCENT is unset
 
 
@@ -671,7 +671,7 @@ class Default(WorkerEntrypoint):
             log(f"Deye unavailable: {error_summary(exc)[1]}")
             return logic.Reading(problem=("unreachable", type(exc).__name__))
         now = time.time()
-        max_age = self.whole("MAX_DATA_AGE_SECONDS", "480", " of seconds")
+        max_age = self.whole("MAX_DATA_AGE_SECONDS", "600", " of seconds")
         sn = secrets["INVERTER_SN"]
         key = self.var("GRID_VOLTAGE_KEY", "GridVoltageL1L2")
         load_key = self.var("BACKUP_LOAD_KEY", "UPSLoadPower")
