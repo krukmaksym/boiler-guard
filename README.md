@@ -14,7 +14,7 @@ Every minute:
 
 1. Poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`.
    - If Deye is unreachable, the inverter is offline, or the reading is older
-     than `MAX_DATA_AGE_SECONDS` (600 s: the logger normally uploads about every 70 s,
+     than `MAX_DATA_AGE_SECONDS` (360 s: the logger normally uploads about every 70 s,
      but Deye Cloud has served readings 4–5 minutes old for hours), do nothing. The plug
      keeps its current state.
    - If Deye refuses for a rate or quota limit (HTTP 429, or codes `1001001`, `2101002`,
@@ -439,7 +439,7 @@ python3 -m unittest discover -s tests -v
 - Switching isn't instant: the logger uploads about every 70 s and the Worker runs once a
   minute, so a grid change usually takes 1–3 minutes to act on. When Deye Cloud serves
   delayed data (4–5 minutes old on 2026-12-05) it takes longer, and readings up to
-  `MAX_DATA_AGE_SECONDS` (10 minutes) old are still used.
+  `MAX_DATA_AGE_SECONDS` (6 minutes) old are still used.
 
 ## License
 

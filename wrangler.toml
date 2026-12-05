@@ -70,11 +70,12 @@ HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
 VOLTAGE_COOLDOWN_SECONDS = "300"
-# Readings older than this are not trusted. The logger normally uploads about every 70 s
-# (readings 45-110 s old), but on 2026-12-05 Deye Cloud served readings 4-5 min old for
-# hours, and the old 180 s limit rejected every one. 600 s rides out such delays; it must
-# stay under BLIND_OFF_SECONDS.
-MAX_DATA_AGE_SECONDS = "600"
+# Readings older than this are not trusted. Measured 2026-12-05: the logger normally uploads
+# about every 70 s (readings 45-110 s old), but for hours Deye Cloud served readings 4-5 min
+# (up to ~330 s) old, and the old 180 s limit rejected every one. 360 s covers that delay
+# with a little margin, without trusting a stalled logger's data for long. It must stay
+# under BLIND_OFF_SECONDS.
+MAX_DATA_AGE_SECONDS = "360"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
@@ -160,11 +161,12 @@ HIGH_OFF_VOLTAGE = "265"
 # After any switch-off (outage or low/high voltage), the voltage must stay in range this long
 # before the boiler switches back on (0 = no wait).
 VOLTAGE_COOLDOWN_SECONDS = "600"
-# Readings older than this are not trusted. The logger normally uploads about every 70 s
-# (readings 45-110 s old), but on 2026-12-05 Deye Cloud served readings 4-5 min old for
-# hours, and the old 180 s limit rejected every one. 600 s rides out such delays; it must
-# stay under BLIND_OFF_SECONDS.
-MAX_DATA_AGE_SECONDS = "600"
+# Readings older than this are not trusted. Measured 2026-12-05: the logger normally uploads
+# about every 70 s (readings 45-110 s old), but for hours Deye Cloud served readings 4-5 min
+# (up to ~330 s) old, and the old 180 s limit rejected every one. 360 s covers that delay
+# with a little margin, without trusting a stalled logger's data for long. It must stay
+# under BLIND_OFF_SECONDS.
+MAX_DATA_AGE_SECONDS = "360"
 # After this long without a trustworthy Deye reading the boiler is switched off, in case
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
