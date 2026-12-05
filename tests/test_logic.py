@@ -255,14 +255,14 @@ class CooldownTest(unittest.TestCase):
     def test_track_cooldown_counts_the_time_uploads_cover(self):
         track = logic.track_cooldown
         self.assertEqual(track(None, NOW - 70, 300, 420, NOW), ((NOW - 70, NOW - 70, 0.0, NOW, NOW), 300))
-        moved = track((NOW, NOW + 60, 60.0, NOW + 9, NOW + 9), NOW + 130, 300, 420, NOW + 999)
+        moved = track(logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9), NOW + 130, 300, 420, NOW + 999)
         self.assertEqual(moved, ((NOW, NOW + 130, 130.0, NOW + 9, NOW + 9), 170))  # arrival kept
-        self.assertEqual(track((NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
+        self.assertEqual(track(logic.Pending(NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
         self.assertEqual(track(None, NOW, 0, 420)[1], 0)
 
     def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
         track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
-        pending = (NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
+        pending = logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
         # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. Only `step` counts.
         skipped = ((NOW, NOW + 300, 60.0 + step, NOW + 9, NOW + 9), 150)
         self.assertEqual(track(pending, NOW + 300, 300, 420), skipped)
@@ -275,7 +275,7 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(track(pending, NOW + 480, 300, 420)[0][0], NOW)  # just within
 
     def test_the_same_or_an_older_upload_adds_nothing(self):
-        pending = (NOW, NOW + 120, 120.0, NOW, NOW)
+        pending = logic.Pending(NOW, NOW + 120, 120.0, NOW, NOW)
         for seen in (NOW + 120, NOW + 30):
             self.assertEqual(logic.track_cooldown(pending, seen, 300, 420), (pending, 180))
 
@@ -480,6 +480,11 @@ class DeyeTokenTest(unittest.TestCase):
     def test_failure(self):
         with self.assertRaises(logic.ApiError):
             logic.parse_deye_token(200, {"success": False, "msg": "bad password"})
+
+    def test_failure_cuts_deyes_message(self):  # it goes to the logs
+        with self.assertRaises(logic.ApiError) as caught:
+            logic.parse_deye_token(200, {"success": False, "msg": "x" * 5000})
+        self.assertLess(len(str(caught.exception)), 200)
 
     def test_login_backoff(self):
         self.assertTrue(logic.deye_login_backoff(200))  # Deye refused: bad credentials

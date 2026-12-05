@@ -154,7 +154,6 @@ BLIND_REASONS = {
     "unreachable": "Deye Cloud не відповідає",
     "api": "Deye Cloud повертає помилку",
     "limit": "Deye Cloud обмежив запити (ліміт API)",
-    "limit_pause": "Deye Cloud обмежив запити (ліміт API)",  # logins paused after that
     "missing": "Deye не повертає даних про інвертор",
     "offline": "Deye показує інвертор офлайн (ймовірно, у його Wi-Fi-логера немає інтернету)",
     "stale": "дані від інвертора не оновлюються (у Wi-Fi-логера немає інтернету або Deye Cloud запізнюється)",
@@ -162,6 +161,7 @@ BLIND_REASONS = {
     "clock": "час даних від Deye у майбутньому (збій годинника)",
     "no_value": "Deye не передає напругу мережі",
 }
+BLIND_REASONS["limit_pause"] = BLIND_REASONS["limit"]  # logins paused after a limit: the same cause
 
 
 def blind_message(reason=None, off_in_minutes=None, data_age=None):

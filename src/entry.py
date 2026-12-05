@@ -980,7 +980,7 @@ class Default(WorkerEntrypoint):
             cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        seen = time.time() - run["data_age"] if fresh and run["data_age"] >= 0 else pending[1]
+        seen = time.time() - run["data_age"] if fresh and run["data_age"] >= 0 else pending.last
         return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
@@ -1223,25 +1223,25 @@ class Default(WorkerEntrypoint):
             if reading.data_age is not None and reading.data_age < 0:
                 # An upload time ahead of this clock: counted as nothing new, so it can't push
                 # `last` ahead of the real uploads that follow.
-                seen = pending[1] if pending else now
+                seen = pending.last if pending else now
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
-            back_since, stable_since = tracked[3], tracked[4]  # this clock, like the switch-off time
+            back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload: about one write a minute while waiting
                 value = "|".join(str(float(part)) for part in tracked)
-                if pending is None or tracked[0] != pending[0]:
+                if pending is None or tracked.first != pending.first:
                     await self.state_put(ON_PENDING_KEY, value)
                 else:  # only the count moved on: the Durable Object alone, no KV write each minute
                     await self.plug().put_value(ON_PENDING_KEY, value, 0)
-            gap = tracked[1] - pending[1] if pending else 0
+            gap = tracked.last - pending.last if pending else 0
             if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
-            elif pending[1] == -math.inf:
+            elif pending.last == -math.inf:
                 log("wait saved by an older version: counting from this upload")
-            elif tracked[0] != pending[0]:
+            elif tracked.first != pending.first:
                 log(f"no in-range upload for {gap:.0f}s; the wait starts again")
             elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:
                 log(f"{gap:.0f}s between uploads; {logic.COOLDOWN_COUNTED_STEP_SECONDS}s of it counts")

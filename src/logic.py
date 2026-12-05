@@ -60,7 +60,10 @@ def parse_deye_token(status, data):
     if status != 200 or not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
         error = DeyeLimitError if deye_limited(status, data) else ApiError
-        raise error(f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={msg!r})")
+        # msg is Deye's text and ends up in the logs: cut like the data path's.
+        raise error(
+            f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={str(msg)[:80]!r})"
+        )
     token = data.get("accessToken")
     if not isinstance(token, str) or not token:
         raise ApiError("Deye token response has no accessToken")
@@ -440,6 +443,16 @@ def cooldown_left(since, now, cooldown_seconds):
 COOLDOWN_COUNTED_STEP_SECONDS = 90
 
 
+class Pending(NamedTuple):
+    """The cooldown's saved wait (see parse_pending and track_cooldown)."""
+
+    first: float  # upload time of the first in-range reading of this count
+    last: float  # upload time of the latest one (-inf: none yet)
+    counted: float  # seconds of the uploads the wait has counted
+    arrived: float  # Worker clock: when the first in-range reading arrived (outage length)
+    counting: float  # Worker clock: when this count began ("stable for")
+
+
 def parse_pending(text):
     """(first, last, counted, arrived, counting) for the cooldown, saved as
     "first|last|counted|arrived|counting": the first and latest in-range upload times,
@@ -454,12 +467,12 @@ def parse_pending(text):
     if any(value is None for value in values):
         return None
     if len(values) == 1:
-        return values[0], -math.inf, 0.0, values[0], values[0]  # -inf: any upload restarts
+        return Pending(values[0], -math.inf, 0.0, values[0], values[0])  # -inf: any upload restarts
     first, last = values[0], values[1]
     counted = values[2] if len(values) >= 3 else last - first
     arrived = values[3] if len(values) >= 4 else first
     counting = values[4] if len(values) == 5 else arrived
-    return first, last, counted, arrived, counting
+    return Pending(first, last, counted, arrived, counting)
 
 
 def track_cooldown(
@@ -474,15 +487,15 @@ def track_cooldown(
     back); a restart records its own. Returns (pending to save, seconds left)."""
     now = seen if arrived is None else arrived
     if pending is None:
-        tracked = (seen, seen, 0.0, now, now)
-    elif seen - pending[1] > max_gap:
-        tracked = (seen, seen, 0.0, pending[3], now)  # not seen for too long: count again
-    elif seen <= pending[1]:
+        tracked = Pending(seen, seen, 0.0, now, now)
+    elif seen - pending.last > max_gap:
+        tracked = Pending(seen, seen, 0.0, pending.arrived, now)  # not seen for too long: count again
+    elif seen <= pending.last:
         tracked = pending  # the same upload again, or an older one: nothing new seen
     else:
-        first, last, counted, since, counting = pending
-        tracked = (first, seen, counted + min(seen - last, step), since, counting)
-    left = min(max(cooldown_seconds - tracked[2], 0.0), float(cooldown_seconds))
+        counted = pending.counted + min(seen - pending.last, step)
+        tracked = pending._replace(last=seen, counted=counted)
+    left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
     return tracked, left
 
 
