@@ -455,6 +455,12 @@ COOLDOWN_COUNTED_STEP_SECONDS = 90
 # dropped. Two upload intervals, so ordinary spacing (one may be missed) isn't held up.
 COOLDOWN_TRUSTED_GAP_SECONDS = 2 * COOLDOWN_COUNTED_STEP_SECONDS
 
+# The upload that confirms a held jump must not itself be stamped more than this ahead of
+# the Worker clock: two glitched stamps in a row, each later than the one before, look
+# just like a real stream by upload times alone, but a real upload is never from the
+# future. "Time Sync" keeps the inverter's clock on time; this is slack for a little skew.
+COOLDOWN_CLOCK_SKEW_SECONDS = COOLDOWN_COUNTED_STEP_SECONDS
+
 
 class Pending(NamedTuple):
     """The cooldown's saved wait (see parse_pending and track_cooldown)."""
@@ -520,7 +526,8 @@ def track_cooldown(
 
     A gap over max_gap (data that old isn't trusted at all) starts the count again, and
     any jump over COOLDOWN_TRUSTED_GAP_SECONDS (max_gap included) is only acted on once
-    the next upload shows the stream kept moving (see Pending.suspect). Deye has served
+    the next upload shows the stream kept moving, with that upload not stamped ahead of
+    the Worker clock (see COOLDOWN_CLOCK_SKEW_SECONDS and Pending.suspect). Deye has served
     uploads stamped ahead of the Worker clock and re-served old records, so a jump is not
     trusted on its own: a repeated stamp or one behind `last` adds nothing, and a glitch
     is dropped when the uploads fall back behind it. The first upload of a count is the
@@ -536,7 +543,8 @@ def track_cooldown(
     else:
         tracked = pending
         if pending.suspect != 0.0:
-            if seen > pending.suspect:  # the uploads kept moving: the jump was real
+            if pending.suspect < seen <= now + COOLDOWN_CLOCK_SKEW_SECONDS:
+                # the uploads kept moving, and not into the future: the jump was real
                 gap = pending.suspect - pending.last
                 if gap > max_gap:
                     # Too old to count from: start again at the upload that jumped (it is
@@ -552,7 +560,9 @@ def track_cooldown(
                     )
             elif seen < pending.suspect:  # the stream fell back behind it: a glitch, drop it
                 tracked = pending._replace(suspect=0.0, suspect_at=0.0)
-            # seen == suspect: the same record again; keep waiting for a newer one
+            # seen == suspect: the same record again; keep waiting for a newer one. Past
+            # it but ahead of the clock: another glitch, held below in its place, so the
+            # uploads falling back behind it drop both.
         if tracked.last == -math.inf:  # main saved only an arrival: any upload starts
             tracked = Pending(seen, seen, 0.0, tracked.arrived, now)
         elif seen > tracked.last:
@@ -566,13 +576,15 @@ def track_cooldown(
             tracked.counted == 0.0
             and tracked.first == tracked.last
             and tracked.first - tracked.counting > COOLDOWN_TRUSTED_GAP_SECONDS
-            and tracked.last - seen <= max_gap
+            and seen >= tracked.counting - max_gap
         ):
             # The first upload of this count was stamped further ahead of the clock when
             # this count began than a real gap can be (a logger's clock may run a little
             # ahead, not this far): count from the real upload behind it instead of
             # stalling until the clock catches up. A record from before the dip is no
-            # such stamp, so it can't pull the count back; comparing with `counting` (not
+            # such stamp, so it can't pull the count back, and the upload behind is bounded
+            # by the clock when the count began, not by how far ahead the glitch was (that
+            # can pass max_gap and stall the wait); comparing with `counting` (not
             # `arrived`) keeps a restarted count's own start out of it. `arrived`/
             # `counting` stay: the grid came back when it did.
             tracked = tracked._replace(first=seen, last=seen, suspect=0.0, suspect_at=0.0)

@@ -612,12 +612,13 @@ class VoltageCooldownTest(EntryTestCase):
             (dropped.last, dropped.counted, dropped.suspect),
             (base + 240, 60.0 + logic.COOLDOWN_COUNTED_STEP_SECONDS, 0.0),
         )
-        # A real jump past MAX_DATA_AGE_SECONDS starts the count again, but only once the
-        # next upload confirms the stream kept moving.
-        far = base + 3 * 60 + 300 + 500
-        await self.upload_at(worker, 5, far)
+        # A real jump past MAX_DATA_AGE_SECONDS (uploads missing until minute 13, then on
+        # time) starts the count again, but only once the next upload confirms the stream
+        # kept moving.
+        far = base + 13 * 60
+        await self.upload_at(worker, 13, far)
         self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]).counted, dropped.counted)
-        await self.upload_at(worker, 6, far + 60)
+        await self.upload_at(worker, 14, far + 60)
         restarted = await worker.pending_state()
         # The count starts at the real upload that jumped, not at the one that confirmed
         # it: the first gap after the restart counts too.
@@ -798,10 +799,12 @@ class VoltageCooldownTest(EntryTestCase):
             await worker.check({}, [], {})
             self.at(worker, 207.0, 3)  # the next run has nothing to clear
             await worker.check({}, [], {})
+        # The held jump goes from the Durable Object alone (no KV mirror), once.
         self.assertEqual(
             [call.args[0] for call in delete.call_args_list],
-            [entry.ON_PENDING_KEY, entry.ON_SUSPECT_KEY, entry.ON_PENDING_KEY],
+            [entry.ON_PENDING_KEY, entry.ON_PENDING_KEY],
         )
+        self.assertNotIn(entry.ON_SUSPECT_KEY, worker.plug_data)
 
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
@@ -1362,9 +1365,9 @@ class BlindFailSafeTest(EntryTestCase):
         await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
         await self.uploads(worker, state, [4800], lambda at: 4700)  # 460 s: held
         with mock.patch.object(entry, "log") as logged:
-            # The next upload confirms the long gap and is itself another big jump: the
-            # count restarts at 4700, and 5360 is held for the run after.
-            await self.uploads(worker, state, [4860], lambda at: 5360)
+            # The next upload (on the clock, 40 s old) confirms the long gap and is itself
+            # another big jump: the count restarts at 4700, and 5360 is held for the run after.
+            await self.uploads(worker, state, [5400], lambda at: 5360)
         lines = [call.args[0] for call in logged.call_args_list]
         self.assertIn("no in-range upload for 460s; the wait starts again", lines)
         self.assertFalse([line for line in lines if "first upload of the wait" in line])
