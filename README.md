@@ -49,10 +49,11 @@ Every minute:
    - after any switch-off, the boiler switches back on only once the voltage has
      stayed in the "on" range for `VOLTAGE_COOLDOWN_SECONDS` (300 s); any dip restarts
      the wait. This covers outages too, since a short outage and reconnect flaps the
-     boiler the same way. The wait is counted on the inverter's upload times, from the
-     first reading back in range to the latest one, not on the Worker's clock, and it
-     starts again after a gap of more than 3 minutes between uploads (one missed upload
-     is fine): late or missing data never stands in for minutes nobody saw.
+     boiler the same way. The wait adds up the time the inverter's in-range uploads
+     cover, not the Worker's clock: each gap between two uploads counts at most 90 s
+     (about one upload interval), so when Deye skips uploads the wait gets longer
+     instead of trusting minutes nobody saw. A gap longer than `MAX_DATA_AGE_SECONDS`
+     starts the wait again.
 3. If the desired state is unchanged since the last run, stop. No Shelly call
    (except for 3 minutes after an admin's manual off, see
    [`/boiler`](#controlling-the-boiler-boiler-admin-only)).
@@ -132,6 +133,10 @@ npx --no-install wrangler kv namespace create STATE     # put the id in wrangler
 scripts/deploy.sh .prod.vars                            # code + secrets as one version
 npx --no-install wrangler tail boiler-guard             # watch the minute-by-minute logs
 ```
+
+Each run's log line includes the reading's age (`data 75s old`), so the Workers
+Observability logs show how late Deye's data runs: the record to set
+`MAX_DATA_AGE_SECONDS` from.
 
 To change only secrets later: `scripts/upload-secrets.sh .prod.vars` (also seeds
 `BEARER_TOKEN` into KV if set).

@@ -1034,19 +1034,24 @@ class BlindFailSafeTest(EntryTestCase):
         self.assertIn("Бойлер знову увімкнено", on[0])
         self.assertNotIn("blind_off", state)
 
-    async def test_the_cooldown_needs_uploads_without_a_gap(self):
-        worker, state = await self.switched_off_blind()
-        # The same upload from 3900, served late for 12 minutes: nothing new is seen.
-        await self.uploads(worker, state, range(4000, 4700, 60), lambda at: 3900)
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3900|3900")
+    async def test_the_cooldown_counts_only_what_uploads_cover(self):
+        worker, state = await self.switched_off_blind()  # a 10-minute cooldown here
+        await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4240.0|300.0")
+        # As on 2026-12-05 10:10-10:13: the same upload served for 3 runs, then a jump.
+        await self.uploads(worker, state, range(4360, 4481, 60), lambda at: 4240)
+        await self.uploads(worker, state, [4540], lambda at: 4480)  # 240 s on: 90 s counts
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3940.0|4480.0|390.0")
+        await self.uploads(worker, state, range(4600, 4721, 60), lambda at: at - 60)  # 570 s
         self.assertEqual(self.switched, [])
-        # Uploads resume at 4400: 500 s unseen, so the wait starts again from there.
-        await self.uploads(worker, state, [4460], lambda at: 4400)
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "4400|4400")
-        await self.uploads(worker, state, range(4520, 5000, 60), lambda at: at - 60)
-        self.assertEqual(self.switched, [])  # uploads to 4880: 480 s covered
-        await self.uploads(worker, state, [5060], lambda at: at - 60)  # 5000: 600 s
+        await self.uploads(worker, state, [4780], lambda at: at - 60)  # 630 s
         self.assertEqual(self.switched, [logic.ON])
+
+    async def test_a_long_gap_restarts_the_cooldown(self):
+        worker, state = await self.switched_off_blind()
+        await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
+        await self.uploads(worker, state, [4800], lambda at: 4700)  # 460 s: over MAX_DATA_AGE
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "4700.0|4700.0|0.0")
 
     async def test_data_back_without_grid_is_told_as_the_outage_it_is(self):
         worker, state = await self.switched_off_blind()

@@ -428,32 +428,44 @@ def cooldown_left(since, now, cooldown_seconds):
     return min(max(cooldown_seconds - (now - since), 0.0), float(cooldown_seconds))
 
 
-# The longest gap between two in-range uploads the cooldown accepts: the logger uploads
-# about every 70 s, so this lets one upload go missing, not two. A longer gap went unseen,
-# and the grid may have failed and come back in it, so the wait starts again.
-COOLDOWN_MAX_GAP_SECONDS = 180
+# How much of the time between two in-range uploads the cooldown counts: about one upload
+# interval (~70 s, measured 2026-12-05) with some slack. A longer gap went partly unseen
+# (on 2026-12-05 Deye once skipped ~4 minutes of uploads while running late), so only
+# this much of it counts and the wait gets longer instead of trusting minutes nobody saw.
+COOLDOWN_COUNTED_STEP_SECONDS = 90
 
 
 def parse_pending(text):
-    """(first, last) upload times of the cooldown's in-range readings, saved as
-    "first|last"; None when missing or garbage. An older plain time reads as both."""
+    """(first, last, counted) for the cooldown's in-range uploads, saved as
+    "first|last|counted": the first and latest upload times and the seconds of them
+    the wait has counted. None when missing or garbage. Older values still read: a plain
+    time as (t, t, 0), and "first|last" as having counted all of it."""
     parts = str(text).split("|") if text else []
-    if len(parts) not in (1, 2):
+    if not 1 <= len(parts) <= 3:
         return None
-    first, last = parse_time(parts[0]), parse_time(parts[-1])
-    return None if first is None or last is None else (first, last)
+    values = [parse_time(part) for part in parts]
+    if any(value is None for value in values):
+        return None
+    first, last = values[0], values[min(len(values), 2) - 1]
+    counted = values[2] if len(values) == 3 else last - first
+    return first, last, counted
 
 
-def track_cooldown(pending, seen, cooldown_seconds, max_gap=COOLDOWN_MAX_GAP_SECONDS):
+def track_cooldown(pending, seen, cooldown_seconds, max_gap, step=COOLDOWN_COUNTED_STEP_SECONDS):
     """The cooldown after a switch-off, run on the inverter's upload times: the boiler
-    may switch back on once in-range uploads cover cooldown_seconds with no gap over
-    max_gap between them. pending: parse_pending()'s (first, last) or None; seen: this
-    in-range reading's upload time. Returns ((first, last) to save, seconds left)."""
+    may switch back on once in-range uploads add up to cooldown_seconds, each gap
+    between two of them counting at most `step` seconds. A gap over max_gap (data that
+    old isn't trusted at all) starts the wait again. pending: parse_pending()'s value or
+    None; seen: this in-range reading's upload time. Returns (pending to save, seconds left)."""
     if pending is None or seen - pending[1] > max_gap:
-        first, last = seen, seen  # (re)starts: nothing was seen before, or not in between
+        tracked = (seen, seen, 0.0)  # (re)starts: nothing seen before, or not for too long
+    elif seen <= pending[1]:
+        tracked = pending  # the same upload again, or an older one: nothing new seen
     else:
-        first, last = pending[0], max(pending[1], seen)  # an older reading adds nothing
-    return (first, last), cooldown_left(first, last, cooldown_seconds)
+        first, last, counted = pending
+        tracked = (first, seen, counted + min(seen - last, step))
+    left = min(max(cooldown_seconds - tracked[2], 0.0), float(cooldown_seconds))
+    return tracked, left
 
 
 def plug_state(data, channel=0):

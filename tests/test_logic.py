@@ -237,24 +237,35 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(logic.cooldown_left(None, NOW, 0), 0)
 
     def test_parse_pending(self):
-        self.assertEqual(logic.parse_pending("100.5|160"), (100.5, 160.0))
-        self.assertEqual(logic.parse_pending("100"), (100.0, 100.0))  # saved before "first|last"
-        for bad in (None, "", "garbage", "1|x", "1|2|3"):
+        self.assertEqual(logic.parse_pending("100.5|160|45"), (100.5, 160.0, 45.0))
+        self.assertEqual(logic.parse_pending("100"), (100.0, 100.0, 0.0))  # saved as a plain time
+        self.assertEqual(logic.parse_pending("100|160"), (100.0, 160.0, 60.0))  # saved as "first|last"
+        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4"):
             self.assertIsNone(logic.parse_pending(bad))
 
-    def test_track_cooldown(self):
-        start = logic.track_cooldown(None, NOW, 300)
-        self.assertEqual(start, ((NOW, NOW), 300))
-        self.assertEqual(logic.track_cooldown((NOW, NOW + 120), NOW + 190, 300), ((NOW, NOW + 190), 110))
-        self.assertEqual(logic.track_cooldown((NOW, NOW + 240), NOW + 300, 300), ((NOW, NOW + 300), 0))
-        # An older upload than the last one seen adds nothing.
-        self.assertEqual(logic.track_cooldown((NOW, NOW + 240), NOW + 100, 300), ((NOW, NOW + 240), 60))
-        # A gap over COOLDOWN_MAX_GAP_SECONDS went unseen: the wait starts again.
-        gap = logic.COOLDOWN_MAX_GAP_SECONDS
-        self.assertEqual(logic.track_cooldown((NOW, NOW + 60), NOW + 60 + gap, 300)[1], 60)  # just within
-        late = NOW + 61 + gap
-        self.assertEqual(logic.track_cooldown((NOW, NOW + 60), late, 300), ((late, late), 300))
-        self.assertEqual(logic.track_cooldown(None, NOW, 0)[1], 0)
+    def test_track_cooldown_counts_the_time_uploads_cover(self):
+        track = logic.track_cooldown
+        self.assertEqual(track(None, NOW, 300, 420), ((NOW, NOW, 0.0), 300))
+        self.assertEqual(track((NOW, NOW + 60, 60.0), NOW + 130, 300, 420), ((NOW, NOW + 130, 130.0), 170))
+        self.assertEqual(track((NOW, NOW + 240, 240.0), NOW + 300, 300, 420)[1], 0)
+        self.assertEqual(track(None, NOW, 0, 420)[1], 0)
+
+    def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
+        track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
+        # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. Only `step` counts.
+        self.assertEqual(
+            track((NOW, NOW + 60, 60.0), NOW + 300, 300, 420), ((NOW, NOW + 300, 60.0 + step), 150)
+        )
+        # Longer than MAX_DATA_AGE_SECONDS without an upload: the wait starts again.
+        self.assertEqual(
+            track((NOW, NOW + 60, 60.0), NOW + 481, 300, 420), ((NOW + 481, NOW + 481, 0.0), 300)
+        )
+        self.assertEqual(track((NOW, NOW + 60, 60.0), NOW + 480, 300, 420)[0][0], NOW)  # just within
+
+    def test_the_same_or_an_older_upload_adds_nothing(self):
+        pending = (NOW, NOW + 120, 120.0)
+        for seen in (NOW + 120, NOW + 30):
+            self.assertEqual(logic.track_cooldown(pending, seen, 300, 420), (pending, 180))
 
     def test_parse_time(self):
         self.assertEqual(logic.parse_time("1800000000.5"), 1800000000.5)

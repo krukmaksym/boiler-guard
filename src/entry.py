@@ -676,7 +676,7 @@ class Default(WorkerEntrypoint):
             log(f"Deye unavailable: {error_summary(exc)[1]}")
             return logic.Reading(problem=("unreachable", type(exc).__name__))
         now = time.time()
-        max_age = self.whole("MAX_DATA_AGE_SECONDS", "420", " of seconds")
+        max_age = self.max_data_age()
         sn = secrets["INVERTER_SN"]
         key = self.var("GRID_VOLTAGE_KEY", "GridVoltageL1L2")
         load_key = self.var("BACKUP_LOAD_KEY", "UPSLoadPower")
@@ -954,6 +954,10 @@ class Default(WorkerEntrypoint):
             "durations": await self.durations(run, plug, power, energy),
         }
 
+    def max_data_age(self):
+        """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""
+        return self.whole("MAX_DATA_AGE_SECONDS", "420", " of seconds")
+
     async def cooldown_remaining(self, data_age=None):
         """Seconds until a voltage switch-off may end (the voltage is back in range and
         has to stay there), or None when the boiler isn't waiting for that. The wait runs
@@ -965,12 +969,11 @@ class Default(WorkerEntrypoint):
         if pending is None:
             return None
         try:
-            cooldown = self.cooldown_seconds()
+            cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        if data_age is None:
-            return logic.cooldown_left(pending[0], pending[1], cooldown)
-        return logic.track_cooldown(pending, time.time() - data_age, cooldown)[1]
+        seen = time.time() - data_age if data_age is not None else pending[1]
+        return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
         """Apply only the latest valid button press from an admin; tell non-admins and
@@ -1175,6 +1178,8 @@ class Default(WorkerEntrypoint):
         after_gap = "blind_since" in state  # the previous run(s) had no trustworthy reading
         now = time.time()
         reason = problem and problem[0]
+        # Logged with every trusted reading: the record MAX_DATA_AGE_SECONDS is set from.
+        age_text = f", data {reading.data_age:.0f}s old" if reading.data_age is not None else ""
         outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
@@ -1202,23 +1207,26 @@ class Default(WorkerEntrypoint):
         pending = tracked = None
         if desired == logic.ON and saved == COOLDOWN_OFF:
             now = time.time()
-            # The wait runs on Deye's upload times, not on this clock, and restarts after a
-            # gap between uploads: late or missing data never stands in for unseen minutes.
+            # The wait adds up the time Deye's uploads cover, not this clock's: late or
+            # missing data never stands in for minutes nobody saw (see track_cooldown).
             seen = now - reading.data_age if reading.data_age is not None else now
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
-            tracked, wait_left = logic.track_cooldown(pending, seen, cooldown)
+            tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age())
             back_since = tracked[0]
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload (about one write a minute while waiting)
-                await self.state_put(ON_PENDING_KEY, f"{tracked[0]}|{tracked[1]}")
+                await self.state_put(ON_PENDING_KEY, "|".join(str(float(value)) for value in tracked))
+            gap = tracked[1] - pending[1] if pending else 0
             if pending is None:
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
             elif tracked[0] != pending[0]:
-                log(f"no in-range upload for {tracked[1] - pending[1]:.0f}s; the wait starts again")
-            log(f"grid {voltage:.1f}V back in range; switching on after {cooldown}s of stable voltage")
+                log(f"no in-range upload for {gap:.0f}s; the wait starts again")
+            elif gap > logic.COOLDOWN_COUNTED_STEP_SECONDS:
+                log(f"{gap:.0f}s between uploads; {logic.COOLDOWN_COUNTED_STEP_SECONDS}s of it counts")
+            log(f"grid {voltage:.1f}V{age_text} back in range; switching on after {cooldown}s of it")
             await self.enforce_hold(secrets, channel, run)
             return
         if desired == logic.OFF and saved == COOLDOWN_OFF:
@@ -1227,7 +1235,7 @@ class Default(WorkerEntrypoint):
         elif desired == logic.OFF and saved == logic.OFF:
             await self.state_put(DESIRED_KEY, COOLDOWN_OFF)  # switched off before the cooldown existed
         if step.action == logic.KEEP:
-            log(f"grid {voltage:.1f}V, relay={relay!r}, desired={desired}; no change")
+            log(f"grid {voltage:.1f}V, relay={relay!r}, desired={desired}{age_text}; no change")
             await self.enforce_hold(secrets, channel, run)
             return
 
@@ -1254,7 +1262,7 @@ class Default(WorkerEntrypoint):
         if actual != target:
             await self.shelly("/device/relay/control", secrets, channel=channel, turn=target)
             run["plug"] = target
-            log(f"grid {voltage:.1f}V, relay={relay!r}: switched plug {actual} -> {target}")
+            log(f"grid {voltage:.1f}V, relay={relay!r}{age_text}: switched plug {actual} -> {target}")
         else:
             log(f"grid {voltage:.1f}V: plug already {actual}" + (" (held off by admin)" if held else ""))
         await self.track_boiler(target, plug_data, channel, switched=actual != target)
