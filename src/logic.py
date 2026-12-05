@@ -51,7 +51,7 @@ def parse_deye_token(status, data):
     """Return (access_token, ttl_seconds) from a Deye /account/token response."""
     if status != 200 or not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
-        raise ApiError(f"Deye token request failed (HTTP {status}, msg={msg!r})")
+        raise ApiError(f"Deye token request failed (HTTP {status}, code={deye_code(data)}, msg={msg!r})")
     token = data.get("accessToken")
     if not isinstance(token, str) or not token:
         raise ApiError("Deye token response has no accessToken")
@@ -64,12 +64,28 @@ def parse_deye_token(status, data):
     return token, ttl
 
 
-def deye_login_backoff(status):
+# Deye's own server faults, which it reports as HTTP 200 with success: false
+# (3201001 "Service Currently Unavailable", 3501004 "remote rpc exception").
+DEYE_SERVER_ERROR_CODES = frozenset({"3201001", "3501004"})
+# Deye refusing for rate or quota limits (too many requests, client too frequent,
+# quota exceeded, the appId's daily limit).
+DEYE_LIMIT_CODES = frozenset({"1001001", "2101002", "2101045", "2101010"})
+
+
+def deye_code(data):
+    """Deye's response code as text ("1000000" is success), or None."""
+    code = data.get("code") if isinstance(data, dict) else None
+    return None if code is None else str(code)
+
+
+def deye_login_backoff(status, data=None):
     """True when a failed Deye login should pause further logins. Deye answering and
     refusing (bad credentials, rate limit, odd response) risks an account lockout if
-    retried every minute; a 5xx is Deye's own outage and must not blind the guard for
-    the whole backoff once Deye is back."""
-    return not (isinstance(status, int) and 500 <= status <= 599)
+    retried every minute; a 5xx, or a server-fault code, is Deye's own outage and must
+    not blind the guard for the whole backoff once Deye is back."""
+    if isinstance(status, int) and 500 <= status <= 599:
+        return False
+    return deye_code(data) not in DEYE_SERVER_ERROR_CODES
 
 
 DEYE_NO_PERMISSION_CODE = "2101042"  # "auth no operation permission"
@@ -159,6 +175,7 @@ class Reading(NamedTuple):
     battery: float | None = None  # battery W, negative while charging
     relay: str | None = None  # grid relay text: "Pull-in" or "Break"
     problem: tuple | None = None
+    data_age: float | None = None  # seconds since the inverter's last upload, when Deye says
     battery_voltage: float | None = None  # V
     grid_power: float | None = None  # W drawn from the grid
     grid_current: float | None = None  # A on the grid input, as Deye measures it
@@ -183,7 +200,7 @@ def device_readings(
     max_age_seconds=180,
 ):
     """A Reading from one device lookup; the functions above each return one field."""
-    device, problem = _fresh_device(data, sn, now, max_age_seconds)
+    device, data_age, problem = _fresh_device(data, sn, now, max_age_seconds)
     voltage = _reading(device, key)
     if problem is None and voltage is None:
         problem = ("no_value", f"no {key} value")
@@ -194,6 +211,7 @@ def device_readings(
         battery=_reading(device, battery_key),
         relay=_text(device, relay_key),
         problem=problem,
+        data_age=data_age,
         battery_voltage=_reading(device, battery_voltage_key),
         grid_power=_reading(device, grid_power_key),
         grid_current=_reading(device, grid_current_key),
@@ -217,30 +235,33 @@ def battery_amps(load_watts, battery_volts=None):
 
 
 def _fresh_device(data, sn, now, max_age_seconds):
-    """(the inverter's entry, None) if the response is successful, online and fresh,
-    else (None, (code, detail)) saying why not."""
+    """(the inverter's entry, data age in seconds, None) if the response is successful,
+    online and fresh, else (None, age or None, (code, detail)) saying why not."""
     if not isinstance(data, dict) or not data.get("success"):
         msg = data.get("msg") if isinstance(data, dict) else None
-        return None, ("api", f"Deye returned no data (msg={str(msg)[:80]!r})")
+        code = deye_code(data)
+        kind = "limit" if code in DEYE_LIMIT_CODES else "api"
+        return None, None, (kind, f"Deye returned no data (code={code}, msg={str(msg)[:80]!r})")
     device = next(
         (d for d in _dicts(data.get("deviceDataList")) if str(d.get("deviceSn")) == str(sn)),
         None,
     )
     if device is None:
-        return None, ("missing", "inverter not in Deye response")
+        return None, None, ("missing", "inverter not in Deye response")
     if device.get("deviceState") != 1:
-        return None, ("offline", f"inverter offline (deviceState={device.get('deviceState')!r})")
+        return None, None, ("offline", f"inverter offline (deviceState={device.get('deviceState')!r})")
 
     collected = device.get("collectionTime")
     if not isinstance(collected, (int, float)) or isinstance(collected, bool):
-        return None, ("stale", "no collectionTime")
+        return None, None, ("stale", "no collectionTime")
     if collected > 1e12:  # milliseconds
         collected /= 1000
-    if now - collected > max_age_seconds:
-        return None, ("stale", f"last upload {(now - collected) / 60:.0f} min ago")
-    if collected - now > max_age_seconds:  # beyond clock skew: it would count as fresh for good
-        return None, ("stale", f"upload time {(collected - now) / 60:.0f} min in the future")
-    return device, None
+    age = now - collected
+    if age > max_age_seconds:
+        return None, age, ("stale", f"last upload {age / 60:.0f} min ago")
+    if -age > max_age_seconds:  # beyond clock skew: it would count as fresh for good
+        return None, None, ("stale", f"upload time {-age / 60:.0f} min in the future")
+    return device, age, None
 
 
 def _reading(device, key):

@@ -153,16 +153,20 @@ def switch_failed_message(desired):
 BLIND_REASONS = {
     "unreachable": "Deye Cloud не відповідає",
     "api": "Deye Cloud повертає помилку",
+    "limit": "Deye Cloud обмежив запити (ліміт API)",
     "missing": "Deye не повертає даних про інвертор",
     "offline": "Deye показує інвертор офлайн (ймовірно, у його Wi-Fi-логера немає інтернету)",
-    "stale": "дані від інвертора не оновлюються (ймовірно, у його Wi-Fi-логера немає інтернету)",
+    "stale": "дані від інвертора не оновлюються (у Wi-Fi-логера немає інтернету або Deye Cloud запізнюється)",
     "no_value": "Deye не передає напругу мережі",
 }
 
 
-def blind_message(reason=None, off_in_minutes=None):
-    """off_in_minutes: when the fail-safe switch-off (BLIND_OFF_SECONDS) follows, if it does."""
+def blind_message(reason=None, off_in_minutes=None, data_age=None):
+    """off_in_minutes: when the fail-safe switch-off (BLIND_OFF_SECONDS) follows, if it does.
+    data_age: seconds since the inverter's last upload, shown for stale data."""
     cause = BLIND_REASONS.get(reason)
+    if cause and reason == "stale" and data_age and data_age > 0:
+        cause += f"; останні дані — {duration_text(data_age)} тому"
     text = (
         "⚠️ Вже 5 хвилин немає даних від інвертора Deye"  # BLIND_AFTER_SECONDS, fixed in code
         + (f": {cause}" if cause else "")
@@ -241,17 +245,17 @@ WEBHOOK_PROBLEM_MESSAGES = {
 # Each takes the state dict and returns a message (or None), updating state in place.
 
 
-def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0):
+def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=None):
     """Track how long Deye has been unavailable (voltage None). reason: why, as a
     BLIND_REASONS code, named in the alert; the recovery message says how long it lasted.
     blind_off_seconds: after this long without data the boiler is switched off (0:
-    never); the alert says how soon that is."""
+    never); the alert says how soon that is. data_age: see blind_message."""
     if voltage is None:
         since = state.setdefault("blind_since", now)
         if not state.get("blind_notified") and now - since >= BLIND_AFTER_SECONDS:
             state["blind_notified"] = True
             left = blind_off_seconds - (now - since) if blind_off_seconds else 0
-            return blind_message(reason, max(round(left / 60), 1) if left > 0 else None)
+            return blind_message(reason, max(round(left / 60), 1) if left > 0 else None, data_age)
         return None
     notified = state.pop("blind_notified", False)
     since = state.pop("blind_since", now)

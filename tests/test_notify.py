@@ -56,6 +56,18 @@ class BlindTest(unittest.TestCase):
         self.assertIn("Deye. Автоматичне", notify.blind_message("whatever"))
         self.assertIn("офлайн", notify.blind_message("offline"))
 
+    def test_stale_names_both_causes_and_the_data_age(self):
+        state = {}
+        notify.on_voltage(state, None, T0, "stale", data_age=290)
+        msg = notify.on_voltage(state, None, T0 + 5 * 60, "stale", data_age=290)
+        self.assertIn("Deye Cloud запізнюється", msg)
+        self.assertIn("останні дані — 5 хв тому", msg)
+        self.assertNotIn("тому", notify.blind_message("stale"))  # age unknown: left out
+        self.assertNotIn("тому", notify.blind_message("offline", data_age=290))  # only for stale
+
+    def test_api_limits_have_their_own_reason(self):
+        self.assertIn("ліміт API", notify.blind_message("limit"))
+
     def test_short_glitch_is_silent(self):
         state = {}
         notify.on_voltage(state, None, T0)

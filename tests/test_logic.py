@@ -71,6 +71,9 @@ class GridVoltageTest(unittest.TestCase):
         self.assertIsNone(logic.reading_problem(deye(), SN, NOW))
         self.assertEqual(code(None), "api")
         self.assertEqual(code({"success": False, "msg": "x"}), "api")
+        for limit in ("1001001", "2101002", "2101045", "2101010", 2101045):
+            self.assertEqual(code({"success": False, "code": limit, "msg": "x"}), "limit")
+        self.assertEqual(code({"success": False, "code": "3201001", "msg": "x"}), "api")
         self.assertEqual(code(deye(sn="other")), "missing")
         self.assertEqual(code(deye(state=2)), "offline")
         self.assertEqual(code(deye(collected=None)), "stale")
@@ -442,6 +445,14 @@ class DeyeTokenTest(unittest.TestCase):
         self.assertFalse(logic.deye_login_backoff(500))  # Deye's own outage: retry next run
         self.assertFalse(logic.deye_login_backoff(503))
 
+    def test_deye_server_fault_codes_do_not_back_off(self):
+        # Deye reports its own outages as HTTP 200 with a code: retry next run, as for a 5xx.
+        for code in ("3201001", "3501004"):
+            self.assertFalse(logic.deye_login_backoff(200, {"success": False, "code": code}))
+        for code in ("2101019", "2101045", "1001001", 2101025):  # refusals, limits: pause
+            self.assertTrue(logic.deye_login_backoff(200, {"success": False, "code": code}))
+        self.assertTrue(logic.deye_login_backoff(200, None))
+
     def test_auth_error_detection(self):
         self.assertTrue(logic.is_deye_auth_error(401, None))
         self.assertTrue(logic.is_deye_auth_error(200, {"success": False, "msg": "token expired"}))
@@ -553,6 +564,7 @@ class DeviceReadingsTest(unittest.TestCase):
             -1200.0,
             "Pull-in",
             None,
+            data_age=60,
             battery_voltage=56.39,
             grid_power=1840.0,
             grid_current=8.12,

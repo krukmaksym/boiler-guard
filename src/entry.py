@@ -550,7 +550,7 @@ class Default(WorkerEntrypoint):
         try:
             token, ttl = logic.parse_deye_token(status, data)
         except logic.ApiError:
-            if logic.deye_login_backoff(status):
+            if logic.deye_login_backoff(status, data):
                 await self.back_off_login()
             raise
         MEMO["token"] = token
@@ -1090,7 +1090,8 @@ class Default(WorkerEntrypoint):
         disconnected = relay_state is True
         after_gap = "blind_since" in state  # the previous run(s) had no trustworthy reading
         now = time.time()
-        outbox.append(notify.on_voltage(state, voltage, now, problem and problem[0], blind_off))
+        reason = problem and problem[0]
+        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
             due = bool(blind_off) and blind_for >= blind_off
