@@ -734,6 +734,35 @@ class VoltageCooldownTest(EntryTestCase):
         self.assertEqual(switched_at, 7)  # one run to drop the glitch, not a ~280 s stall
         self.assertEqual(self.switched, [logic.OFF, logic.ON])
 
+    async def test_a_record_from_before_the_dip_cannot_start_the_count_early(self):
+        """Deye can re-serve an in-range upload from before the dip right after the wait
+        starts. It is no glitched first stamp, so the count must not move back to it."""
+        worker = await self.low_voltage_off()
+        worker.env.VOLTAGE_COOLDOWN_SECONDS = "300"
+        base = 1_800_000_000.0
+        switched_at = None
+        # Runs every 70 s; the uploads keep coming every 70 s as well. The second run
+        # serves a record from before the dip instead of the next upload.
+        for run, upload in enumerate((40, -30, 110, 180, 250, 320, 390, 460), start=1):
+            self.now = base + run * 70
+            reading = logic.Reading(230.0, data_age=self.now - base - upload, uploaded=base + upload)
+            worker.deye_reading = mock.AsyncMock(return_value=reading)
+            await worker.check({}, [], {})
+            if switched_at is None and logic.ON in self.switched:
+                switched_at = run
+        self.assertEqual(switched_at, 7)  # the pre-dip record counts for nothing
+        self.assertEqual(self.switched, [logic.OFF, logic.ON])
+
+    async def test_a_dropped_glitch_in_a_six_field_wait_is_removed(self):
+        worker = await self.low_voltage_off()
+        base = 1_800_000_000.0
+        # As the first build of this branch saved it: five fields plus the held glitch.
+        worker.plug_data[entry.ON_PENDING_KEY] = f"{base}|{base + 60}|60.0|{base}|{base}|{base + 480}"
+        await self.upload_at(worker, 2, base + 60)  # the uploads fall back behind the glitch
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], f"{base}|{base + 60}|60.0|{base}|{base}")
+        pending = await worker.pending_state()
+        self.assertEqual((pending.last, pending.counted, pending.suspect), (base + 60, 60.0, 0.0))
+
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
         worker.plug_data[entry.ON_PENDING_KEY] = str(self.now)  # as main saves it
@@ -1287,6 +1316,18 @@ class BlindFailSafeTest(EntryTestCase):
         # confirmed it (4760) counts too, so no real upload is thrown away.
         self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "4700.0|4760.0|60.0|4000.0|4800.0")
         self.assertNotIn(entry.ON_SUSPECT_KEY, worker.plug_data)
+
+    async def test_a_restart_followed_by_another_jump_is_logged_as_a_restart(self):
+        worker, state = await self.switched_off_blind()
+        await self.uploads(worker, state, range(4000, 4301, 60), lambda at: at - 60)
+        await self.uploads(worker, state, [4800], lambda at: 4700)  # 460 s: held
+        with mock.patch.object(entry, "log") as logged:
+            # The next upload confirms the long gap and is itself another big jump: the
+            # count restarts at 4700, and 5360 is held for the run after.
+            await self.uploads(worker, state, [4860], lambda at: 5360)
+        lines = [call.args[0] for call in logged.call_args_list]
+        self.assertIn("no in-range upload for 460s; the wait starts again", lines)
+        self.assertFalse([line for line in lines if "first upload of the wait" in line])
 
     async def test_data_back_without_grid_is_told_as_the_outage_it_is(self):
         worker, state = await self.switched_off_blind()

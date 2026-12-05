@@ -280,6 +280,14 @@ class CooldownTest(unittest.TestCase):
         counted, left = logic.track_cooldown(adopted, NOW + 120, 300, 420, NOW + 120)
         self.assertEqual((counted.last, counted.counted, left), (NOW + 120, 60.0, 240))
 
+    def test_an_older_record_does_not_replace_a_recent_first_upload(self):
+        """Deye can serve an in-range record from before the dip right after the wait
+        starts; it is only a plausible first upload when that start was stamped far
+        ahead of this clock, not when it arrived on time (or a little late)."""
+        pending = logic.Pending(NOW, NOW, 0.0, NOW + 30, NOW + 30)  # first upload 30 s late
+        for seen in (NOW - 70, NOW - 300):
+            self.assertEqual(logic.track_cooldown(pending, seen, 300, 420, NOW + 60), (pending, 300))
+
     def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
         track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
         pending = logic.Pending(NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)

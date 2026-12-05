@@ -524,8 +524,10 @@ def track_cooldown(
     uploads stamped ahead of the Worker clock and re-served old records, so a jump is not
     trusted on its own: a repeated stamp or one behind `last` adds nothing, and a glitch
     is dropped when the uploads fall back behind it. The first upload of a count is the
-    only one trusted unchecked; a real upload behind it takes its place while nothing has
-    been counted, so a stamp ahead there doesn't stall the wait. A
+    only one trusted unchecked; one stamped so far ahead that it can't be a clock skew is
+    replaced by the real upload behind it while nothing has been counted, so it doesn't
+    stall the wait (a record from before the dip, or a clock a little ahead, never
+    qualifies). A
     confirmed jump past max_gap restarts at the upload that jumped, not at the later one
     that confirmed it, so that real upload is not thrown away."""
     now = seen if arrived is None else arrived
@@ -560,10 +562,17 @@ def track_cooldown(
                     tracked = tracked._replace(suspect=seen, suspect_at=now)  # hold it
             else:
                 tracked = tracked._replace(last=seen, counted=tracked.counted + min(gap, step))
-        elif tracked.counted == 0.0 and tracked.first == tracked.last and tracked.last - seen <= max_gap:
-            # The first upload of this count was stamped ahead (it is the only one so
+        elif (
+            tracked.counted == 0.0
+            and tracked.first == tracked.last
+            and tracked.first - tracked.arrived > COOLDOWN_TRUSTED_GAP_SECONDS
+            and tracked.last - seen <= max_gap
+        ):
+            # The first upload of this count was stamped further ahead of this clock
+            # than a real gap can be (a logger's clock may run a little ahead, not this
             # far): count from the real upload behind it instead of stalling until the
-            # Worker clock catches up. `arrived`/`counting` stay: the grid came back
+            # clock catches up. A record from before the dip is no such stamp, so it
+            # can't pull the count back. `arrived`/`counting` stay: the grid came back
             # when it did.
             tracked = tracked._replace(first=seen, last=seen, suspect=0.0, suspect_at=0.0)
         # else: the same upload again, or an older one: nothing new seen

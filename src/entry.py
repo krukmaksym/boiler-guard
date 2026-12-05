@@ -1271,12 +1271,16 @@ class Default(WorkerEntrypoint):
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload: about one write a minute while waiting
-                if pending is None or tracked[:5] != pending[:5]:
+                dropped = pending is not None and pending.suspect and not tracked.suspect
+                if pending is None or tracked[:5] != pending[:5] or dropped:
                     value = "|".join(str(float(part)) for part in tracked[:5])
-                    if pending is None or tracked.first != pending.first:
-                        await self.state_put(ON_PENDING_KEY, value)
-                    else:  # only the count moved on: the Durable Object alone, no KV write each minute
+                    if pending is not None and tracked.first == pending.first and not dropped:
+                        # only the count moved on: the Durable Object alone, no KV write each minute
                         await self.plug().put_value(ON_PENDING_KEY, value, 0)
+                    else:
+                        # Also rewrites a six-field wait from an earlier build as five,
+                        # so a dropped glitch can't be read back from its old sixth field.
+                        await self.state_put(ON_PENDING_KEY, value)
                 if tracked.suspect:
                     if pending is None or (tracked.suspect, tracked.suspect_at) != (
                         pending.suspect,
@@ -1291,7 +1295,7 @@ class Default(WorkerEntrypoint):
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
             elif pending.last == -math.inf:
                 log("wait saved by an older version: counting from this upload")
-            elif tracked.first != pending.first and tracked.first == tracked.last:
+            elif tracked.first < pending.first:
                 # The first upload of the wait was stamped ahead of the real ones: count
                 # from the upload behind it instead of waiting for this clock.
                 log(
