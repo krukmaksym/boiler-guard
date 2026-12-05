@@ -763,6 +763,46 @@ class VoltageCooldownTest(EntryTestCase):
         pending = await worker.pending_state()
         self.assertEqual((pending.last, pending.counted, pending.suspect), (base + 60, 60.0, 0.0))
 
+    async def test_a_held_jump_does_not_outlive_its_wait_across_a_rollback(self):
+        """A rollback to main clears only the five-field wait, leaving a held jump in its
+        own key; the next wait must start clean, not inherit it."""
+        worker = await self.low_voltage_off()
+        base = 1_800_000_000.0
+        worker.plug_data.pop(entry.ON_PENDING_KEY, None)
+        worker.plug_data[entry.ON_SUSPECT_KEY] = f"{base + 480}|{base}"
+        await self.upload_at(worker, 1, base + 60)
+        self.assertNotIn(entry.ON_SUSPECT_KEY, worker.plug_data)
+        pending = await worker.pending_state()
+        self.assertEqual((pending.last, pending.suspect), (base + 60, 0.0))
+
+    async def test_a_held_jump_from_an_earlier_wait_is_not_attached(self):
+        """When main started the new wait before this version was redeployed, the old
+        jump is still there; it was first seen before this wait arrived, so it isn't its."""
+        worker = await self.low_voltage_off()
+        base = 1_800_000_000.0
+        arrived = base + 60
+        worker.plug_data[entry.ON_PENDING_KEY] = f"{arrived}|{arrived}|0.0|{arrived}|{arrived}"
+        worker.plug_data[entry.ON_SUSPECT_KEY] = f"{base + 480}|{base}"
+        pending = await worker.pending_state()
+        self.assertEqual((pending.last, pending.suspect), (arrived, 0.0))
+
+    async def test_a_dip_without_a_wait_does_not_touch_the_held_key(self):
+        """clear_on_pending runs every minute of a long low-voltage spell; only the run
+        that ends a real wait should ask the Durable Object to delete a held jump."""
+        worker = await self.low_voltage_off()
+        await self.upload_at(worker, 1, 1_800_000_000.0 + 60)  # a wait is in progress
+        worker.plug_data[entry.ON_SUSPECT_KEY] = "1800000180.0|1800000060.0"
+        delete = mock.AsyncMock(wraps=worker.state_delete)
+        with mock.patch.object(worker, "state_delete", delete):
+            self.at(worker, 207.0, 2)  # the dip ends the wait
+            await worker.check({}, [], {})
+            self.at(worker, 207.0, 3)  # the next run has nothing to clear
+            await worker.check({}, [], {})
+        self.assertEqual(
+            [call.args[0] for call in delete.call_args_list],
+            [entry.ON_PENDING_KEY, entry.ON_SUSPECT_KEY, entry.ON_PENDING_KEY],
+        )
+
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()
         worker.plug_data[entry.ON_PENDING_KEY] = str(self.now)  # as main saves it

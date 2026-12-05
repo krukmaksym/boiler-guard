@@ -519,8 +519,10 @@ class Default(WorkerEntrypoint):
 
     async def clear_on_pending(self):
         """The voltage left the range again (or the boiler is back on): the wait restarts."""
-        await self.state_delete(ON_PENDING_KEY)
-        await self.state_delete(ON_SUSPECT_KEY)
+        # A held jump only exists while the wait does, so don't ask the Durable Object to
+        # delete it on every run of a long low-voltage spell (it is almost never set).
+        if await self.state_delete(ON_PENDING_KEY):
+            await self.state_delete(ON_SUSPECT_KEY)
 
     async def pending_state(self):
         """The saved wait with the held jump, if any, attached. The jump has its own key
@@ -529,7 +531,9 @@ class Default(WorkerEntrypoint):
         if pending is None or pending.last == -math.inf:
             return pending
         suspect, suspect_at = logic.parse_suspect(await self.state_get(ON_SUSPECT_KEY))
-        if suspect <= pending.last:  # none, or one an older version already moved past
+        if suspect <= pending.last or suspect_at < pending.arrived:
+            # None; one an older version already moved past; or one first seen before
+            # this wait arrived, so it belongs to a wait that has ended.
             return pending
         return pending._replace(suspect=suspect, suspect_at=suspect_at)
 
@@ -1271,6 +1275,10 @@ class Default(WorkerEntrypoint):
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload: about one write a minute while waiting
+                if pending is None:
+                    # A held jump can outlive its wait across a rollback, because main
+                    # clears only the five-field wait: a new wait starts with none attached.
+                    await self.state_delete(ON_SUSPECT_KEY)
                 dropped = pending is not None and pending.suspect and not tracked.suspect
                 if pending is None or tracked[:5] != pending[:5] or dropped:
                     value = "|".join(str(float(part)) for part in tracked[:5])
