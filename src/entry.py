@@ -56,7 +56,7 @@ MEMO = {}
 DESIRED_KEY = "state:desired"
 HELD_ON = logic.HELD_ON  # saved values of DESIRED_KEY besides "on"/"off": see logic.plan
 COOLDOWN_OFF = logic.COOLDOWN_OFF
-ON_PENDING_KEY = "state:on_pending"  # when the voltage came back in range (COOLDOWN_OFF only)
+ON_PENDING_KEY = "state:on_pending"  # upload time of the first reading back in range (COOLDOWN_OFF only)
 MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = automatic
 # Set for a few minutes after the admin presses ⛔: the cron then checks the plug really
 # stayed off (a switch-on racing the press, or reading a not-yet-visible mode from KV,
@@ -671,7 +671,7 @@ class Default(WorkerEntrypoint):
             log(f"Deye unavailable: {error_summary(exc)[1]}")
             return logic.Reading(problem=("unreachable", type(exc).__name__))
         now = time.time()
-        max_age = self.whole("MAX_DATA_AGE_SECONDS", "360", " of seconds")
+        max_age = self.whole("MAX_DATA_AGE_SECONDS", "420", " of seconds")
         sn = secrets["INVERTER_SN"]
         key = self.var("GRID_VOLTAGE_KEY", "GridVoltageL1L2")
         load_key = self.var("BACKUP_LOAD_KEY", "UPSLoadPower")
@@ -944,21 +944,23 @@ class Default(WorkerEntrypoint):
             "empty_percent": self.battery_empty_percent(),
             "manual_off": await self.held_off(),
             "power": power,
-            "wait_seconds": await self.cooldown_remaining(),
+            "wait_seconds": await self.cooldown_remaining(run.get("data_age")),
             **self.reply_limits(with_off=True),
             "durations": await self.durations(run, plug, power, energy),
         }
 
-    async def cooldown_remaining(self):
+    async def cooldown_remaining(self, data_age=None):
         """Seconds until a voltage switch-off may end (the voltage is back in range and
-        has to stay there), or None when the boiler isn't waiting for that."""
+        has to stay there), or None when the boiler isn't waiting for that. data_age: the
+        latest reading's, as the wait runs on upload times (see check())."""
         if (await self.saved_desired())[0] != COOLDOWN_OFF:
             return None
         since = logic.parse_time(await self.state_get(ON_PENDING_KEY))
         if since is None:
             return None
         try:
-            return logic.cooldown_left(since, time.time(), self.cooldown_seconds())
+            seen = time.time() - (data_age or 0)
+            return logic.cooldown_left(since, seen, self.cooldown_seconds())
         except ConfigError:
             return None
 
@@ -1191,13 +1193,16 @@ class Default(WorkerEntrypoint):
         back_since, wait_left = None, 0.0  # when the voltage came back in range after a switch-off
         if desired == logic.ON and saved == COOLDOWN_OFF:
             now = time.time()
+            # The wait runs on Deye's upload times, not on this clock: data served late can
+            # then never stand in for minutes nobody saw, and a stalled upload stops the wait.
+            seen = now - reading.data_age if reading.data_age is not None else now
             back_since = logic.parse_time(await self.state_get(ON_PENDING_KEY))
-            wait_left = logic.cooldown_left(back_since, now, cooldown)
+            wait_left = logic.cooldown_left(back_since, seen, cooldown)
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
             if back_since is None:
-                await self.state_put(ON_PENDING_KEY, str(now))
+                await self.state_put(ON_PENDING_KEY, str(seen))
                 # Tell the family now; the switch-on message follows after the wait.
                 outbox.append(notify.on_back(state, voltage, now, round(cooldown / 60), held))
             log(f"grid {voltage:.1f}V back in range; switching on after {cooldown}s of stable voltage")

@@ -558,6 +558,9 @@ class VoltageCooldownTest(EntryTestCase):
         self.at(worker, 230.0, 4)
         snapshot = await worker.status_snapshot({"voltage": 230.0})
         self.assertEqual(snapshot["wait_seconds"], 7 * 60)
+        # The wait runs on upload times: a reading 2 min old has seen 2 min less of it.
+        snapshot = await worker.status_snapshot({"voltage": 230.0, "data_age": 120})
+        self.assertEqual(snapshot["wait_seconds"], 9 * 60)
 
 
 class PlugStateTest(EntryTestCase):
@@ -1014,6 +1017,23 @@ class BlindFailSafeTest(EntryTestCase):
         self.assertEqual(self.switched, [logic.ON])
         self.assertIn("Бойлер знову увімкнено", on[0])
         self.assertNotIn("blind_off", state)
+
+    async def test_the_cooldown_runs_on_upload_times(self):
+        worker, state = await self.switched_off_blind()
+        uploaded = [3900]  # the inverter's latest upload, served late
+        worker.deye_reading = mock.AsyncMock(
+            side_effect=lambda _: logic.Reading(230.0, data_age=entry.time.time() - uploaded[0])
+        )
+        await self.run_at(worker, state, 4000)  # the cooldown starts from the upload at 3900
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3900")
+        await self.run_at(worker, state, 4700)  # 700 s on, but no newer upload: nothing seen
+        self.assertEqual(self.switched, [])
+        uploaded[0] = 4400  # 500 s of in-range uploads
+        await self.run_at(worker, state, 4760)
+        self.assertEqual(self.switched, [])
+        uploaded[0] = 4500  # 600 s: switched on, though only 200 s after this upload's run
+        await self.run_at(worker, state, 4820)
+        self.assertEqual(self.switched, [logic.ON])
 
     async def test_data_back_without_grid_is_told_as_the_outage_it_is(self):
         worker, state = await self.switched_off_blind()
