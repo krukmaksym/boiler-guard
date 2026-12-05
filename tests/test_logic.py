@@ -1,4 +1,5 @@
 import copy
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -237,34 +238,44 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(logic.cooldown_left(None, NOW, 0), 0)
 
     def test_parse_pending(self):
-        self.assertEqual(logic.parse_pending("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0))
-        self.assertEqual(logic.parse_pending("100"), (100.0, 100.0, 0.0, 100.0))  # a plain time
-        self.assertEqual(logic.parse_pending("100|160"), (100.0, 160.0, 60.0, 100.0))  # "first|last"
-        self.assertEqual(logic.parse_pending("100|160|45"), (100.0, 160.0, 45.0, 100.0))
-        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5"):
-            self.assertIsNone(logic.parse_pending(bad))
+        parse = logic.parse_pending
+        self.assertEqual(parse("100.5|160|45|130|140"), (100.5, 160.0, 45.0, 130.0, 140.0))
+        self.assertEqual(parse("100.5|160|45|130"), (100.5, 160.0, 45.0, 130.0, 130.0))
+        self.assertEqual(parse("100|160"), (100.0, 160.0, 60.0, 100.0, 100.0))
+        for bad in (None, "", "garbage", "1|x", "1|2|x", "1|2|3|4|5|6"):
+            self.assertIsNone(parse(bad))
+
+    def test_a_wait_saved_by_main_keeps_its_arrival_and_counts_from_the_next_upload(self):
+        pending = logic.parse_pending("100")  # main's plain Worker-clock start
+        self.assertEqual(pending[3], 100.0)
+        # An upload from before that time (data running late) starts the count, not a stall.
+        self.assertEqual(logic.track_cooldown(pending, 40, 300, 420, 130), ((40, 40, 0.0, 100.0, 130), 300))
+        self.assertEqual(logic.track_cooldown(pending, -math.inf, 300, 420)[1], 300)  # /status, no reading
 
     def test_track_cooldown_counts_the_time_uploads_cover(self):
         track = logic.track_cooldown
-        self.assertEqual(track(None, NOW - 70, 300, 420, NOW), ((NOW - 70, NOW - 70, 0.0, NOW), 300))
-        moved = track((NOW, NOW + 60, 60.0, NOW + 9), NOW + 130, 300, 420, NOW + 999)
-        self.assertEqual(moved, ((NOW, NOW + 130, 130.0, NOW + 9), 170))  # arrival kept
-        self.assertEqual(track((NOW, NOW + 240, 240.0, NOW), NOW + 300, 300, 420)[1], 0)
+        self.assertEqual(track(None, NOW - 70, 300, 420, NOW), ((NOW - 70, NOW - 70, 0.0, NOW, NOW), 300))
+        moved = track((NOW, NOW + 60, 60.0, NOW + 9, NOW + 9), NOW + 130, 300, 420, NOW + 999)
+        self.assertEqual(moved, ((NOW, NOW + 130, 130.0, NOW + 9, NOW + 9), 170))  # arrival kept
+        self.assertEqual(track((NOW, NOW + 240, 240.0, NOW, NOW), NOW + 300, 300, 420)[1], 0)
         self.assertEqual(track(None, NOW, 0, 420)[1], 0)
 
     def test_a_gap_counts_one_step_and_a_long_one_restarts(self):
         track, step = logic.track_cooldown, logic.COOLDOWN_COUNTED_STEP_SECONDS
-        pending = (NOW, NOW + 60, 60.0, NOW + 9)
+        pending = (NOW, NOW + 60, 60.0, NOW + 9, NOW + 9)
         # 2026-12-05 10:04 -> 10:08: Deye skipped ~4 minutes of uploads. Only `step` counts.
-        self.assertEqual(track(pending, NOW + 300, 300, 420), ((NOW, NOW + 300, 60.0 + step, NOW + 9), 150))
-        # Longer than MAX_DATA_AGE_SECONDS without an upload: the count starts again, but
-        # the grid didn't go away, so the arrival time stays.
+        skipped = ((NOW, NOW + 300, 60.0 + step, NOW + 9, NOW + 9), 150)
+        self.assertEqual(track(pending, NOW + 300, 300, 420), skipped)
+        # Longer than MAX_DATA_AGE_SECONDS without an upload: the count starts again. The
+        # grid didn't go away, so the arrival stays; "stable for" counts from the restart.
         late = NOW + 481
-        self.assertEqual(track(pending, late, 300, 420), ((late, late, 0.0, NOW + 9), 300))
+        self.assertEqual(
+            track(pending, late, 300, 420, late + 70), ((late, late, 0.0, NOW + 9, late + 70), 300)
+        )
         self.assertEqual(track(pending, NOW + 480, 300, 420)[0][0], NOW)  # just within
 
     def test_the_same_or_an_older_upload_adds_nothing(self):
-        pending = (NOW, NOW + 120, 120.0, NOW)
+        pending = (NOW, NOW + 120, 120.0, NOW, NOW)
         for seen in (NOW + 120, NOW + 30):
             self.assertEqual(logic.track_cooldown(pending, seen, 300, 420), (pending, 180))
 

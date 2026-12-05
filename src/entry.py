@@ -614,13 +614,11 @@ class Default(WorkerEntrypoint):
             return logic.Reading(problem=("limit", "backing off after a Deye limit"))
         reading = await self.fetch_reading(secrets)
         kind = reading.problem[0] if reading.problem else None
-        if kind == "limit" and reading.problem[1] == logic.DeyeLimitPause.__name__:
-            pass  # the login pause refused without asking Deye: neither counted nor cleared
-        elif kind == "limit":
+        if kind == "limit":
             # Every call that got here saw no pause, so each refusal counts once: runs
             # racing past the same pause both write the same next count.
             await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
-        elif backoff and kind != "unreachable":  # Deye answered otherwise: clear it
+        elif backoff and kind not in ("unreachable", "limit_pause"):  # Deye answered otherwise: clear it
             await self.set_limit_backoff(0)
         return reading
 
@@ -670,6 +668,8 @@ class Default(WorkerEntrypoint):
         unavailable for any reason, and its problem is then (code, log detail)."""
         try:
             data = await self.deye_latest(secrets)
+        except logic.DeyeLimitPause as exc:  # no Deye call: neither counted nor clearing the count
+            return logic.Reading(problem=("limit_pause", type(exc).__name__))
         except logic.DeyeLimitError as exc:
             log(f"Deye limit: {error_summary(exc)[1]}")
             return logic.Reading(problem=("limit", type(exc).__name__))
@@ -979,7 +979,7 @@ class Default(WorkerEntrypoint):
             cooldown, max_age = self.cooldown_seconds(), self.max_data_age()
         except ConfigError:
             return None
-        seen = time.time() - run["data_age"] if fresh else pending[1]
+        seen = time.time() - max(run["data_age"], 0) if fresh else pending[1]
         return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
@@ -1211,15 +1211,17 @@ class Default(WorkerEntrypoint):
         # The hold only matters when a switch-on is in question; an ordinary run skips the read.
         held = desired == logic.ON and saved != logic.ON and await self.held_off()
         back_since, wait_left = None, 0.0  # when the voltage came back in range after a switch-off
+        stable_since = None  # when the current count began (a restart after a long gap moves it)
         pending = tracked = None
         if desired == logic.ON and saved == COOLDOWN_OFF:
             now = time.time()
             # The wait adds up the time Deye's uploads cover, not this clock's: late or
             # missing data never stands in for minutes nobody saw (see track_cooldown).
-            seen = now - reading.data_age if reading.data_age is not None else now
+            # An upload time ahead of this clock counts as now: it can't push `last` ahead.
+            seen = now - max(reading.data_age, 0) if reading.data_age is not None else now
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
-            back_since = tracked[3]  # on this clock, like the switch-off time the messages compare
+            back_since, stable_since = tracked[3], tracked[4]  # this clock, like the switch-off time
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
 
         if step.action == logic.WAIT:
@@ -1298,6 +1300,7 @@ class Default(WorkerEntrypoint):
                 actual != target,
                 held=held,
                 back_since=back_since,
+                stable_since=stable_since,
                 disconnected=relay_state,
             )
         )

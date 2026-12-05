@@ -153,7 +153,8 @@ def battery_power(data, sn, now, key="BatteryPower", max_age_seconds=180):
 def reading_problem(data, sn, now, key="GridVoltageL1L2", max_age_seconds=180):
     """Why grid_voltage() gives None, as (code, log detail); None when it doesn't.
 
-    Codes: "api" (Deye said no), "limit" (Deye refused for a rate or quota limit),
+    Codes: "api" (Deye said no), "limit" (Deye refused for a rate or quota limit;
+    entry.py adds "limit_pause" for logins paused after one),
     "missing" (inverter not in the response), "offline" (Deye marks the inverter
     offline), "stale" (no fresh upload), "no_time" (no upload time), "clock" (upload
     time in the future), "no_value" (the voltage key is missing or not a number).
@@ -440,21 +441,25 @@ COOLDOWN_COUNTED_STEP_SECONDS = 90
 
 
 def parse_pending(text):
-    """(first, last, counted, arrived) for the cooldown, saved as
-    "first|last|counted|arrived": the first and latest in-range upload times, the
-    seconds of them the wait has counted, and when (Worker clock) the first in-range
-    reading arrived, for the messages. None when missing or garbage. Older values still
-    read: a plain time as (t, t, 0, t), "first|last" as having counted all of it."""
+    """(first, last, counted, arrived, counting) for the cooldown, saved as
+    "first|last|counted|arrived|counting": the first and latest in-range upload times,
+    the seconds of them the wait has counted, and on the Worker's clock when the first
+    in-range reading arrived (for the outage's length) and when this count began (for
+    how long the voltage was seen stable). None when missing or garbage. A plain time,
+    as main saves the wait, is only an arrival: the count starts at the next upload."""
     parts = str(text).split("|") if text else []
-    if not 1 <= len(parts) <= 4:
+    if not 1 <= len(parts) <= 5:
         return None
     values = [parse_time(part) for part in parts]
     if any(value is None for value in values):
         return None
-    first, last = values[0], values[min(len(values), 2) - 1]
+    if len(values) == 1:
+        return values[0], -math.inf, 0.0, values[0], values[0]  # -inf: any upload restarts
+    first, last = values[0], values[1]
     counted = values[2] if len(values) >= 3 else last - first
-    arrived = values[3] if len(values) == 4 else first
-    return first, last, counted, arrived
+    arrived = values[3] if len(values) >= 4 else first
+    counting = values[4] if len(values) == 5 else arrived
+    return first, last, counted, arrived, counting
 
 
 def track_cooldown(
@@ -465,17 +470,18 @@ def track_cooldown(
     between two of them counting at most `step` seconds. A gap over max_gap (data that
     old isn't trusted at all) starts the count again. pending: parse_pending()'s value
     or None; seen: this in-range reading's upload time; arrived: now on the Worker's
-    clock, kept from the first reading (a long gap doesn't change when the grid came
-    back). Returns (pending to save, seconds left)."""
+    clock. The first arrival is kept (a long gap doesn't change when the grid came
+    back); a restart records its own. Returns (pending to save, seconds left)."""
+    now = seen if arrived is None else arrived
     if pending is None:
-        tracked = (seen, seen, 0.0, seen if arrived is None else arrived)
+        tracked = (seen, seen, 0.0, now, now)
     elif seen - pending[1] > max_gap:
-        tracked = (seen, seen, 0.0, pending[3])  # not seen for too long: count again
+        tracked = (seen, seen, 0.0, pending[3], now)  # not seen for too long: count again
     elif seen <= pending[1]:
         tracked = pending  # the same upload again, or an older one: nothing new seen
     else:
-        first, last, counted, since = pending
-        tracked = (first, seen, counted + min(seen - last, step), since)
+        first, last, counted, since, counting = pending
+        tracked = (first, seen, counted + min(seen - last, step), since, counting)
     left = min(max(cooldown_seconds - tracked[2], 0.0), float(cooldown_seconds))
     return tracked, left
 

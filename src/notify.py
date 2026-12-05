@@ -154,6 +154,7 @@ BLIND_REASONS = {
     "unreachable": "Deye Cloud не відповідає",
     "api": "Deye Cloud повертає помилку",
     "limit": "Deye Cloud обмежив запити (ліміт API)",
+    "limit_pause": "Deye Cloud обмежив запити (ліміт API)",  # logins paused after that
     "missing": "Deye не повертає даних про інвертор",
     "offline": "Deye показує інвертор офлайн (ймовірно, у його Wi-Fi-логера немає інтернету)",
     "stale": "дані від інвертора не оновлюються (у Wi-Fi-логера немає інтернету або Deye Cloud запізнюється)",
@@ -299,6 +300,7 @@ def on_switched(
     cooldown_minutes=0,
     back_since=None,
     disconnected=None,
+    stable_since=None,
 ):
     """Desired state changed and was applied. Silent on the very first run (no previous).
     held: grid is back but the admin switched the boiler off by hand, so it stays off.
@@ -309,7 +311,8 @@ def on_switched(
     boiler switches back on, named in the switch-off message. back_since: when the
     voltage came back in range (the switch-on waited from then), if known.
     disconnected: the inverter's grid relay was open (True), closed (False) or not
-    reported (None) at the switch-off."""
+    reported (None) at the switch-off. stable_since: when the voltage was last seen
+    continuously in range from (default back_since); "stable for" counts from it."""
     state.pop("switch_failed", None)
     if desired == "off":
         if now is not None:
@@ -348,7 +351,8 @@ def on_switched(
     state.pop("present_notified", None)
     if previous is None:
         return None
-    waited = now - back_since if now is not None and back_since is not None else None
+    stable_since = back_since if stable_since is None else stable_since
+    waited = now - stable_since if now is not None and stable_since is not None else None
     if announced or blind:
         # on_back already said the grid is back and for how long; after a fail-safe
         # switch-off (no data) there was no outage to speak of.
