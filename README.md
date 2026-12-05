@@ -86,16 +86,17 @@ the Worker's memory, and notification state is neither read nor overwritten.
   desired state or the admin's hold is read back: if the store loses values, the run
   fails with the usual error alert (and a ⛔ press says the hold wasn't saved) instead
   of the cooldown and the hold silently not working.
-  KV (`STATE`) holds only the derived Deye token, the Deye login and rate-limit back-offs, notification
-  dedup state and Telegram bookkeeping (update offset, webhook replay guard,
-  cooldowns).
+  KV (`STATE`) holds only the derived Deye token, the Deye login and rate-limit
+  back-offs, notification dedup state and Telegram bookkeeping (update offset, webhook
+  replay guard, cooldowns).
 - The only HTTP surface is the optional Telegram webhook (see below). Without
   `TELEGRAM_WEBHOOK_SECRET` every request gets a 404; preview URLs are off.
 - The Shelly auth key is sent in a POST body (never a URL) and only to `*.shelly.cloud`.
   Ideally use a Shelly account that holds only this plug: the key can't be scoped.
 - Outbound requests time out after 15 s and never follow redirects.
 - A failed Deye login backs off for 15 minutes (no account lockout from retry loops),
-  and so does a fresh token that Deye refuses right away. Deye's own outages don't:
+  and so does a fresh token that Deye refuses right away, or a login Deye refuses for a
+  rate or quota limit (the alerts then name the limit). Deye's own outages don't:
   HTTP 5xx and its server-fault codes `3201001`/`3501004` (sent as HTTP 200) are retried
   on the next run, so a Deye hiccup at token refresh doesn't blind the guard for 15 minutes.
 - Secrets are never logged. `.prod.vars`, `.dev.vars` and `.wrangler/` are git-ignored,
@@ -184,7 +185,7 @@ The Worker can message a Telegram chat (texts are in Ukrainian) when:
   is present, and when it has reconnected and the boiler is back on after the cooldown;
 - Deye has given no trustworthy data for 5 minutes (protection paused), with the likely
   cause (Deye unreachable, an API rate or quota limit, inverter offline, stale upload with
-  how old the last data is, an upload time in the future, ...) and how soon the boiler
+  how old the last data is, no upload time or one in the future, ...) and how soon the boiler
   will be switched off as a precaution; when it is (after `BLIND_OFF_SECONDS`); and on
   recovery with how long the gap lasted. Every such run also logs the exact cause, e.g.
   `no trustworthy grid reading (last upload 4 min ago)`;
