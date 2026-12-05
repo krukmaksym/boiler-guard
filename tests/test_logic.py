@@ -280,6 +280,13 @@ class CooldownTest(unittest.TestCase):
         counted, left = logic.track_cooldown(adopted, NOW + 120, 300, 420, NOW + 120)
         self.assertEqual((counted.last, counted.counted, left), (NOW + 120, 60.0, 240))
 
+    def test_a_restarted_first_upload_is_judged_against_this_count(self):
+        """A restart keeps the original `arrived` but resets `counting`; an upload that
+        is on time for this count is not a glitch just because the wait began earlier."""
+        restarted = logic.Pending(1600, 1600, 0.0, 1030, 1600, 1800, 1700)  # next jump held
+        dropped = logic.Pending(1600, 1600, 0.0, 1030, 1600)  # 1250 falls behind and is dropped
+        self.assertEqual(logic.track_cooldown(restarted, 1250, 300, 420, 1740), (dropped, 300))
+
     def test_an_older_record_does_not_replace_a_recent_first_upload(self):
         """Deye can serve an in-range record from before the dip right after the wait
         starts; it is only a plausible first upload when that start was stamped far

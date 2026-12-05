@@ -565,15 +565,16 @@ def track_cooldown(
         elif (
             tracked.counted == 0.0
             and tracked.first == tracked.last
-            and tracked.first - tracked.arrived > COOLDOWN_TRUSTED_GAP_SECONDS
+            and tracked.first - tracked.counting > COOLDOWN_TRUSTED_GAP_SECONDS
             and tracked.last - seen <= max_gap
         ):
-            # The first upload of this count was stamped further ahead of this clock
-            # than a real gap can be (a logger's clock may run a little ahead, not this
-            # far): count from the real upload behind it instead of stalling until the
-            # clock catches up. A record from before the dip is no such stamp, so it
-            # can't pull the count back. `arrived`/`counting` stay: the grid came back
-            # when it did.
+            # The first upload of this count was stamped further ahead of the clock when
+            # this count began than a real gap can be (a logger's clock may run a little
+            # ahead, not this far): count from the real upload behind it instead of
+            # stalling until the clock catches up. A record from before the dip is no
+            # such stamp, so it can't pull the count back; comparing with `counting` (not
+            # `arrived`) keeps a restarted count's own start out of it. `arrived`/
+            # `counting` stay: the grid came back when it did.
             tracked = tracked._replace(first=seen, last=seen, suspect=0.0, suspect_at=0.0)
         # else: the same upload again, or an older one: nothing new seen
     left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
