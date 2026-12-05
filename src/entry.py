@@ -624,8 +624,8 @@ class Default(WorkerEntrypoint):
         reading = await self.fetch_reading(secrets, force=force)
         kind = reading.problem[0] if reading.problem else None
         if kind == "limit":
-            # Every call that got here saw no pause, so each refusal counts once: runs
-            # racing past the same pause both write the same next count.
+            # The refusal counts against the pause this call saw (a forced call asks
+            # during one); runs racing each other write the same next count.
             await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
         elif backoff and kind not in ("unreachable", "limit_pause"):  # Deye answered otherwise: clear it
             await self.set_limit_backoff(0)
@@ -991,7 +991,7 @@ class Default(WorkerEntrypoint):
         except ConfigError:
             return None
         seen = run["uploaded"] if fresh else pending.last
-        return logic.track_cooldown(pending, seen, cooldown, max_age)[1]
+        return logic.track_cooldown(pending, seen, cooldown, max_age, time.time())[1]
 
     async def handle_taps(self, presses, admins, run, acknowledge=False):
         """Apply only the latest valid button press from an admin; tell non-admins and
@@ -1238,7 +1238,9 @@ class Default(WorkerEntrypoint):
             # missing data never stands in for minutes nobody saw (see track_cooldown).
             pending = logic.parse_pending(await self.state_get(ON_PENDING_KEY))
             # Upload times are compared only with upload times, on the inverter's clock,
-            # so a logger clock running ahead of this one (negative data ages) still counts.
+            # so a logger clock running ahead of this one still counts. The same future
+            # stamp read again adds nothing, and a real upload behind it resumes the
+            # count instead of stalling until this clock catches up (see track_cooldown).
             seen = reading.uploaded if reading.uploaded is not None else now
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
             back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off

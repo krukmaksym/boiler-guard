@@ -281,6 +281,22 @@ class CooldownTest(unittest.TestCase):
         for seen in (NOW + 120, NOW + 30):
             self.assertEqual(logic.track_cooldown(pending, seen, 300, 420), (pending, 180))
 
+    def test_the_same_future_stamp_read_again_adds_nothing(self):
+        """One glitched upload ahead of the Worker clock must not look new on every run:
+        otherwise a single reading could satisfy the whole cooldown."""
+        pending = logic.Pending(NOW, NOW + 300, 60.0, NOW, NOW)
+        for minute in range(1, 15):
+            tracked, left = logic.track_cooldown(pending, NOW + 300, 300, 420, NOW + minute * 60)
+            self.assertEqual((tracked, left), (pending, 240), minute)
+
+    def test_a_real_upload_behind_a_future_stamp_resumes_the_count(self):
+        glitched = logic.Pending(NOW, NOW + 300, 60.0, NOW, NOW)
+        recovered, left = logic.track_cooldown(glitched, NOW + 150, 300, 420, NOW + 180)
+        self.assertEqual(recovered, glitched._replace(last=NOW + 150))
+        self.assertEqual(left, 240)  # the gap the glitch may have hidden isn't counted
+        tracked, _ = logic.track_cooldown(recovered, NOW + 210, 300, 420, NOW + 240)
+        self.assertEqual(tracked.counted, 120.0)
+
     def test_parse_time(self):
         self.assertEqual(logic.parse_time("1800000000.5"), 1800000000.5)
         for bad in (None, "", "garbage", "nan", "inf"):

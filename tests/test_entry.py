@@ -593,11 +593,71 @@ class VoltageCooldownTest(EntryTestCase):
         await self.upload_at(worker, 3, base + 3 * 60 + 300)  # stamped 300 s ahead
         pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
         self.assertEqual(pending.counted, 60 + logic.COOLDOWN_COUNTED_STEP_SECONDS)
-        await self.upload_at(worker, 4, base + 4 * 60)  # real uploads behind it add nothing
-        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]), pending)
+        # A real upload behind it resumes the count from there, not from the glitch.
+        await self.upload_at(worker, 4, base + 4 * 60)
+        recovered = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual(recovered.counted, pending.counted)  # its own gap isn't counted
+        self.assertEqual(recovered.last, base + 4 * 60)
         # A jump past MAX_DATA_AGE_SECONDS from the last upload restarts the count instead.
         await self.upload_at(worker, 5, base + 3 * 60 + 300 + 500)
         self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY]).counted, 0)
+
+    async def test_a_future_stamped_upload_does_not_stall_the_wait(self):
+        """Deye's own clock can glitch within MAX_DATA_AGE_SECONDS; a real upload behind
+        the glitched stamp resumes the count instead of waiting for this clock to catch up."""
+        worker = await self.low_voltage_off()
+        del worker.deye_reading  # the real Deye path
+        base = 1_800_000_000.0
+
+        async def latest(secrets, force=False):
+            ahead = 300 if self.now - base == 180 else 0  # one upload stamped 5 min ahead
+            return {
+                "success": True,
+                "deviceDataList": [
+                    {
+                        "deviceSn": SECRETS["INVERTER_SN"],
+                        "deviceState": 1,
+                        "collectionTime": int(self.now - 30 + ahead),
+                        "dataList": [{"key": "GridVoltageL1L2", "value": "230"}],
+                    }
+                ],
+            }
+
+        worker.deye_latest = latest
+        for minute in range(1, 13):
+            self.now = base + minute * 60
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.OFF, logic.ON])
+
+    async def test_reading_the_same_future_stamp_again_does_not_satisfy_the_wait(self):
+        """After a glitch Deye can stop uploading while returning the same future-stamped
+        reading; it must not count as a new upload on every run."""
+        worker = await self.low_voltage_off()
+        del worker.deye_reading  # the real Deye path
+        base = 1_800_000_000.0
+        glitched = base + 3 * 60 + 300
+
+        async def latest(secrets, force=False):
+            uploaded = glitched if self.now - base >= 180 else self.now - 30
+            return {
+                "success": True,
+                "deviceDataList": [
+                    {
+                        "deviceSn": SECRETS["INVERTER_SN"],
+                        "deviceState": 1,
+                        "collectionTime": int(uploaded),
+                        "dataList": [{"key": "GridVoltageL1L2", "value": "230"}],
+                    }
+                ],
+            }
+
+        worker.deye_latest = latest
+        for minute in range(1, 16):
+            self.now = base + minute * 60
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.OFF])  # one reading can't complete the wait
+        pending = logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])
+        self.assertEqual(pending.counted, 60 + logic.COOLDOWN_COUNTED_STEP_SECONDS)
 
     async def test_a_wait_saved_by_main_is_not_announced_again(self):
         worker = await self.low_voltage_off()

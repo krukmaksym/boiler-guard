@@ -490,17 +490,25 @@ def track_cooldown(
     old isn't trusted at all) starts the count again. pending: parse_pending()'s value
     or None; seen: this in-range reading's upload time; arrived: now on the Worker's
     clock. The first arrival is kept (a long gap doesn't change when the grid came
-    back); a restart records its own. Returns (pending to save, seconds left)."""
+    back); a restart records its own. Returns (pending to save, seconds left).
+
+    Upload times ahead of arrived are Deye's clock running ahead or a glitch. The same
+    future stamp read again adds nothing (it is not a new upload); a real upload behind
+    one resumes the count from there, instead of adding nothing until arrived catches up."""
     now = seen if arrived is None else arrived
     if pending is None:
         tracked = Pending(seen, seen, 0.0, now, now)
     elif seen - pending.last > max_gap:
         tracked = Pending(seen, seen, 0.0, pending.arrived, now)  # not seen for too long: count again
-    elif seen <= pending.last:
-        tracked = pending  # the same upload again, or an older one: nothing new seen
-    else:
+    elif seen > pending.last:
         counted = pending.counted + min(seen - pending.last, step)
         tracked = pending._replace(last=seen, counted=counted)
+    elif arrived is not None and pending.last > arrived and seen <= arrived:
+        # last is ahead of this clock (a stamp glitch): resume from a real upload behind
+        # it. Its own gap isn't counted: the glitch may have hidden it.
+        tracked = pending._replace(last=seen)
+    else:
+        tracked = pending  # the same upload again, or an older one: nothing new seen
     left = min(max(cooldown_seconds - tracked.counted, 0.0), float(cooldown_seconds))
     return tracked, left
 
