@@ -630,6 +630,9 @@ class Default(WorkerEntrypoint):
                 found.append((int(item[0]), float(item[1])))
             except (TypeError, ValueError, IndexError):
                 pass
+        # Memory has no TTL: drop what KV would have expired by now.
+        now = time.time()
+        found = [b for b in found if now < b[1] + LIMIT_BACKOFF_TTL_SECONDS]
         return max(found, key=lambda b: (b[1], b[0])) if found else None
 
     async def set_limit_backoff(self, count):

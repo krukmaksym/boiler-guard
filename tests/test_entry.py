@@ -1104,7 +1104,8 @@ class DeyeLimitTest(EntryTestCase):
         worker.deye_post = mock.AsyncMock(return_value=(200, {"success": False, "code": "2101045"}))
         self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
         self.assertEqual(worker.env.STATE.data[entry.TOKEN_BACKOFF_KEY], "limit")
-        worker.env.STATE.data.pop(entry.LIMIT_BACKOFF_KEY)  # past the data backoff: the login pause
+        entry.MEMO.clear()  # a new isolate: the pause's kind must come from KV
+        # By 1300 the 2-minute data backoff has run out, so this reaches the login pause.
         self.assertEqual((await self.reading_at(worker, 1300)).problem[0], "limit")
         self.assertEqual(worker.deye_post.await_count, 1)  # no login during the pause
 
@@ -1138,6 +1139,16 @@ class DeyeLimitTest(EntryTestCase):
         await self.reading_at(worker, 1180)  # refused again: second in a row, so 4 min
         await self.reading_at(worker, 1360)
         self.assertEqual(latest.await_count, 3)
+
+    async def test_an_old_count_in_memory_expires_like_kv(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
+        worker = self.limited_worker(latest)
+        await self.reading_at(worker, 1000)
+        await self.reading_at(worker, 1120)  # count 2, until 1360
+        worker.env.STATE.data.pop(entry.LIMIT_BACKOFF_KEY)  # KV's TTL expired it
+        await self.reading_at(worker, 1360 + entry.LIMIT_BACKOFF_TTL_SECONDS)  # count 1 again
+        await self.reading_at(worker, 1360 + entry.LIMIT_BACKOFF_TTL_SECONDS + 120)
+        self.assertEqual(latest.await_count, 4)  # 2 min, not 4
 
     async def test_memory_wins_over_a_cached_not_found_in_kv(self):
         latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
