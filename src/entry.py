@@ -601,29 +601,36 @@ class Default(WorkerEntrypoint):
         return data
 
     async def deye_reading(self, secrets):
-        """A logic.Reading from one Deye call. Its voltage is None when Deye is
-        unavailable for any reason, and its problem is then (code, log detail)."""
+        """A logic.Reading from one Deye call (fetch_reading), or without any call while
+        a limit backoff lasts (problem "limit"); see fetch_reading for its fields."""
         backoff = await self.limit_backoff()
         if backoff and backoff[1] - time.time() > 5:  # a cron run may start a little early
             return logic.Reading(problem=("limit", "backing off after a Deye limit"))
         reading = await self.fetch_reading(secrets)
-        limited = bool(reading.problem) and reading.problem[0] == "limit"
-        if limited or backoff:  # a new refusal waits longer; any other answer clears it
-            await self.set_limit_backoff((backoff[0] if backoff else 0) + 1 if limited else 0)
+        kind = reading.problem[0] if reading.problem else None
+        if kind == "limit":  # a new refusal waits longer
+            await self.set_limit_backoff((backoff[0] if backoff else 0) + 1)
+        elif backoff and kind != "unreachable":  # Deye answered otherwise: clear it
+            await self.set_limit_backoff(0)
         return reading
 
     async def limit_backoff(self):
-        """(consecutive limit refusals, skip data calls until) or None."""
-        saved = MEMO.get("limit_backoff")
+        """(consecutive limit refusals, skip data calls until) or None: the later of this
+        isolate's memory and KV, since either can miss a fresh one (a failed write, or
+        KV still serving a cached "not found")."""
+        saved = [MEMO.get("limit_backoff")]
         try:
             value = await self.kv_get(LIMIT_BACKOFF_KEY)
-            saved = value.split("|") if value else None
+            saved.append(value.split("|") if value else None)
         except Exception as exc:
             log(f"Deye limit backoff unreadable in KV: {type(exc).__name__}")
-        try:
-            return (int(saved[0]), float(saved[1])) if saved else None
-        except (ValueError, IndexError):
-            return None
+        found = []
+        for item in saved:
+            try:
+                found.append((int(item[0]), float(item[1])))
+            except (TypeError, ValueError, IndexError):
+                pass
+        return max(found, key=lambda b: (b[1], b[0])) if found else None
 
     async def set_limit_backoff(self, count):
         """Skip data calls after `count` refusals in a row (0: clear). Deye asks for a
@@ -645,6 +652,8 @@ class Default(WorkerEntrypoint):
             log(f"Deye limit backoff not saved to KV: {type(exc).__name__}")
 
     async def fetch_reading(self, secrets):
+        """A logic.Reading from one Deye call. Its voltage is None when Deye is
+        unavailable for any reason, and its problem is then (code, log detail)."""
         try:
             data = await self.deye_latest(secrets)
         except logic.DeyeLimitError as exc:
@@ -890,8 +899,11 @@ class Default(WorkerEntrypoint):
         if "plug" in run:
             await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
         plug, power, energy = await self.poll_plug()
+        problem = run.get("problem")
         return {
             "voltage": run.get("voltage"),
+            # Why there's no voltage, as the blind alert names it (None: unknown or not needed).
+            "no_data_reason": notify.BLIND_REASONS.get(problem[0]) if problem else None,
             "plug": plug,
             "soc": run.get("soc"),
             "battery": run.get("battery"),

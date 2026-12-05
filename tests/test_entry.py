@@ -1128,6 +1128,39 @@ class DeyeLimitTest(EntryTestCase):
         self.assertEqual((await self.reading_at(worker, 1360)).problem[0], "api")
         self.assertNotIn(entry.LIMIT_BACKOFF_KEY, worker.env.STATE.data)
 
+    async def test_a_network_error_keeps_the_count(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
+        worker = self.limited_worker(latest)
+        await self.reading_at(worker, 1000)
+        latest.side_effect = RuntimeError("timeout")
+        self.assertEqual((await self.reading_at(worker, 1120)).problem[0], "unreachable")
+        latest.side_effect = None
+        await self.reading_at(worker, 1180)  # refused again: second in a row, so 4 min
+        await self.reading_at(worker, 1360)
+        self.assertEqual(latest.await_count, 3)
+
+    async def test_memory_wins_over_a_cached_not_found_in_kv(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
+        worker = self.limited_worker(latest)
+        await self.reading_at(worker, 1000)
+        worker.env.STATE.data.pop(entry.LIMIT_BACKOFF_KEY)  # KV still says "not found"
+        await self.reading_at(worker, 1060)
+        self.assertEqual(latest.await_count, 1)
+
+    async def test_backs_off_in_memory_while_kv_is_down(self):
+        latest = mock.AsyncMock(return_value={"success": False, "code": "2101045"})
+        worker = self.limited_worker(latest)
+        worker.env.STATE.get = mock.AsyncMock(side_effect=RuntimeError("KV down"))
+        worker.env.STATE.put = mock.AsyncMock(side_effect=RuntimeError("KV down"))
+        await self.reading_at(worker, 1000)
+        await self.reading_at(worker, 1060)
+        self.assertEqual(latest.await_count, 1)
+
+    async def test_status_says_why_there_is_no_data(self):
+        worker = self.worker()
+        snapshot = await worker.status_snapshot({"voltage": None, "problem": ("limit", "x")})
+        self.assertIn("ліміт API", bot.status_message(**snapshot))
+
 
 class DeyeTokenWithoutKvTest(EntryTestCase):
     """A KV outage must not blind the guard (no token) or make it log in every minute."""
