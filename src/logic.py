@@ -428,6 +428,34 @@ def cooldown_left(since, now, cooldown_seconds):
     return min(max(cooldown_seconds - (now - since), 0.0), float(cooldown_seconds))
 
 
+# The longest gap between two in-range uploads the cooldown accepts: the logger uploads
+# about every 70 s, so this lets one upload go missing, not two. A longer gap went unseen,
+# and the grid may have failed and come back in it, so the wait starts again.
+COOLDOWN_MAX_GAP_SECONDS = 180
+
+
+def parse_pending(text):
+    """(first, last) upload times of the cooldown's in-range readings, saved as
+    "first|last"; None when missing or garbage. An older plain time reads as both."""
+    parts = str(text).split("|") if text else []
+    if len(parts) not in (1, 2):
+        return None
+    first, last = parse_time(parts[0]), parse_time(parts[-1])
+    return None if first is None or last is None else (first, last)
+
+
+def track_cooldown(pending, seen, cooldown_seconds, max_gap=COOLDOWN_MAX_GAP_SECONDS):
+    """The cooldown after a switch-off, run on the inverter's upload times: the boiler
+    may switch back on once in-range uploads cover cooldown_seconds with no gap over
+    max_gap between them. pending: parse_pending()'s (first, last) or None; seen: this
+    in-range reading's upload time. Returns ((first, last) to save, seconds left)."""
+    if pending is None or seen - pending[1] > max_gap:
+        first, last = seen, seen  # (re)starts: nothing was seen before, or not in between
+    else:
+        first, last = pending[0], max(pending[1], seen)  # an older reading adds nothing
+    return (first, last), cooldown_left(first, last, cooldown_seconds)
+
+
 def plug_state(data, channel=0):
     """ON/OFF from a Shelly cloud /device/status response; None if offline/unknown."""
     found = _channel_status(data, channel)

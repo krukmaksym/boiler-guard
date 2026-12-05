@@ -253,6 +253,13 @@ class VoltageCooldownTest(EntryTestCase):
         self.now = 1_800_000_000.0 + minutes * 60
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(voltage, soc=80.0, load=0.0))
 
+    async def fill(self, worker, voltage, first, last, state=None, outbox=None):
+        """A reading every minute from first to last, as the cron gives one: the wait
+        restarts after a gap between uploads."""
+        for minute in range(first, last + 1):
+            self.at(worker, voltage, minute)
+            await worker.check({} if state is None else state, [] if outbox is None else outbox, {})
+
     async def low_voltage_off(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=190.0)
         outbox = []
@@ -264,7 +271,7 @@ class VoltageCooldownTest(EntryTestCase):
 
     async def test_switches_on_only_after_the_voltage_stays_in_range(self):
         worker = await self.low_voltage_off()
-        for minute in (1, 5, 10):
+        for minute in range(1, 11):
             self.at(worker, 230.0, minute)
             await worker.check({}, [], {})
             self.assertEqual(self.switched, [logic.OFF])  # still waiting
@@ -281,8 +288,7 @@ class VoltageCooldownTest(EntryTestCase):
         self.at(worker, 207.0, 6)  # in the dead band: not back in range
         await worker.check({}, [], {})
         self.assertNotIn(entry.ON_PENDING_KEY, worker.plug_data)
-        self.at(worker, 230.0, 7)
-        await worker.check({}, [], {})
+        await self.fill(worker, 230.0, 7, 15)
         self.at(worker, 230.0, 16)
         await worker.check({}, [], {})
         self.assertEqual(self.switched, [logic.OFF])
@@ -316,8 +322,7 @@ class VoltageCooldownTest(EntryTestCase):
             "Бойлер увімкнеться за 10 хв, якщо напруга буде стабільною.",
         )
         sent = len([m for m in outbox if m])
-        self.at(worker, 221.0, 5)
-        await worker.check(state, outbox, {})
+        await self.fill(worker, 221.0, 2, 10, state, outbox)
         self.assertEqual(len([m for m in outbox if m]), sent)  # nothing during the wait
         self.at(worker, 221.0, 11)
         await worker.check(state, outbox, {})
@@ -384,9 +389,10 @@ class VoltageCooldownTest(EntryTestCase):
         self.assertIn(
             "✅ Напруга в мережі відновилася (212.0 В). Низька напруга трималася 2 год 38 хв.", outbox[-1]
         )
-        self.at(worker, 216.0, 299)
+        await self.fill(worker, 214.0, 289, 297, state, outbox)
+        self.at(worker, 216.0, 298)
         await worker.check(state, outbox, {})
-        self.assertEqual(outbox[-1], "🔥 Бойлер знову увімкнено: напруга стабільна вже 11 хв.")
+        self.assertEqual(outbox[-1], "🔥 Бойлер знову увімкнено: напруга стабільна вже 10 хв.")
 
     async def test_grid_lost_again_after_back_at_low_voltage_is_announced(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
@@ -414,10 +420,9 @@ class VoltageCooldownTest(EntryTestCase):
 
     async def test_the_status_says_when_the_wait_is_over(self):
         worker = await self.low_voltage_off()
-        self.at(worker, 230.0, 1)
-        await worker.check({}, [], {})
-        self.at(worker, 230.0, 11.5)  # the wait is over, the next run switches on
-        snapshot = await worker.status_snapshot({"voltage": 230.0})
+        await self.fill(worker, 230.0, 1, 10)
+        self.at(worker, 230.0, 11.5)  # an upload at 11 min: the wait is over, the next run switches on
+        snapshot = await worker.status_snapshot({"voltage": 230.0, "data_age": 30})
         self.assertEqual(snapshot["wait_seconds"], 0)
 
     async def test_a_voltage_dip_during_the_wait_is_silent(self):
@@ -441,6 +446,7 @@ class VoltageCooldownTest(EntryTestCase):
         self.at(worker, 230.0, 1)
         await worker.check(state, outbox, {})
         self.assertIn("Бойлер лишається вимкненим: його вимкнули вручну.", outbox[-1])
+        await self.fill(worker, 230.0, 2, 10, state, outbox)
         self.at(worker, 230.0, 11)
         outbox.clear()
         await worker.check(state, outbox, {})
@@ -470,6 +476,7 @@ class VoltageCooldownTest(EntryTestCase):
         self.at(worker, 240.0, 1)  # relay closed again (the default reading has no relay)
         await worker.check({}, [], {})
         self.assertEqual(self.switched, [logic.OFF])  # cooldown
+        await self.fill(worker, 240.0, 2, 10)
         self.at(worker, 240.0, 11)
         await worker.check({}, [], {})
         self.assertEqual(self.switched, [logic.OFF, logic.ON])
@@ -553,14 +560,14 @@ class VoltageCooldownTest(EntryTestCase):
 
     async def test_status_shows_the_wait(self):
         worker = await self.low_voltage_off()
-        self.at(worker, 230.0, 1)
-        await worker.check({}, [], {})
-        self.at(worker, 230.0, 4)
+        await self.fill(worker, 230.0, 1, 4)  # in-range uploads from 1 to 4 min
+        self.at(worker, 230.0, 4.5)
         snapshot = await worker.status_snapshot({"voltage": 230.0})
-        self.assertEqual(snapshot["wait_seconds"], 7 * 60)
-        # The wait runs on upload times: a reading 2 min old has seen 2 min less of it.
+        self.assertEqual(snapshot["wait_seconds"], 7 * 60)  # no reading this run: uploads seen so far
+        snapshot = await worker.status_snapshot({"voltage": 230.0, "data_age": 0})
+        self.assertEqual(snapshot["wait_seconds"], 6.5 * 60)  # this run's newer upload counts too
         snapshot = await worker.status_snapshot({"voltage": 230.0, "data_age": 120})
-        self.assertEqual(snapshot["wait_seconds"], 9 * 60)
+        self.assertEqual(snapshot["wait_seconds"], 7 * 60)  # an older one adds nothing
 
 
 class PlugStateTest(EntryTestCase):
@@ -1005,6 +1012,13 @@ class BlindFailSafeTest(EntryTestCase):
         self.switched.clear()
         return worker, state
 
+    async def uploads(self, worker, state, runs, uploaded):
+        """Runs once a minute over `runs`; uploaded(at) is the upload each one is served."""
+        for at in runs:
+            age = at - uploaded(at)
+            worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, data_age=age))
+            await self.run_at(worker, state, at)
+
     async def test_data_back_in_range_switches_on_after_the_cooldown(self):
         worker, state = await self.switched_off_blind()
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0))
@@ -1012,27 +1026,26 @@ class BlindFailSafeTest(EntryTestCase):
         self.assertIn("знову надходять", back[0])
         self.assertIn("вимкнений через відсутність даних, увімкнеться за 10 хв", back[1])
         self.assertNotIn("Світло повернулося", "".join(back))  # no outage was seen
+        for at in range(4060, 4600, 60):
+            await self.run_at(worker, state, at)
         self.assertEqual(self.switched, [])
         on = await self.run_at(worker, state, 4000 + 600)
         self.assertEqual(self.switched, [logic.ON])
         self.assertIn("Бойлер знову увімкнено", on[0])
         self.assertNotIn("blind_off", state)
 
-    async def test_the_cooldown_runs_on_upload_times(self):
+    async def test_the_cooldown_needs_uploads_without_a_gap(self):
         worker, state = await self.switched_off_blind()
-        uploaded = [3900]  # the inverter's latest upload, served late
-        worker.deye_reading = mock.AsyncMock(
-            side_effect=lambda _: logic.Reading(230.0, data_age=entry.time.time() - uploaded[0])
-        )
-        await self.run_at(worker, state, 4000)  # the cooldown starts from the upload at 3900
-        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3900")
-        await self.run_at(worker, state, 4700)  # 700 s on, but no newer upload: nothing seen
+        # The same upload from 3900, served late for 12 minutes: nothing new is seen.
+        await self.uploads(worker, state, range(4000, 4700, 60), lambda at: 3900)
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "3900|3900")
         self.assertEqual(self.switched, [])
-        uploaded[0] = 4400  # 500 s of in-range uploads
-        await self.run_at(worker, state, 4760)
-        self.assertEqual(self.switched, [])
-        uploaded[0] = 4500  # 600 s: switched on, though only 200 s after this upload's run
-        await self.run_at(worker, state, 4820)
+        # Uploads resume at 4400: 500 s unseen, so the wait starts again from there.
+        await self.uploads(worker, state, [4460], lambda at: 4400)
+        self.assertEqual(worker.plug_data[entry.ON_PENDING_KEY], "4400|4400")
+        await self.uploads(worker, state, range(4520, 5000, 60), lambda at: at - 60)
+        self.assertEqual(self.switched, [])  # uploads to 4880: 480 s covered
+        await self.uploads(worker, state, [5060], lambda at: at - 60)  # 5000: 600 s
         self.assertEqual(self.switched, [logic.ON])
 
     async def test_data_back_without_grid_is_told_as_the_outage_it_is(self):
@@ -1125,9 +1138,29 @@ class DeyeLimitTest(EntryTestCase):
         self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
         self.assertEqual(worker.env.STATE.data[entry.TOKEN_BACKOFF_KEY], "limit")
         entry.MEMO.clear()  # a new isolate: the pause's kind must come from KV
-        # By 1300 the 2-minute data backoff has run out, so this reaches the login pause.
-        self.assertEqual((await self.reading_at(worker, 1300)).problem[0], "limit")
+        # By 1200 the 2-minute data backoff has run out, so this reaches the login pause.
+        self.assertEqual((await self.reading_at(worker, 1200)).problem[0], "limit")
         self.assertEqual(worker.deye_post.await_count, 1)  # no login during the pause
+
+    async def test_a_login_limit_pauses_for_minutes_not_the_fail_safe(self):
+        worker = self.worker()
+        worker.kv_put = mock.AsyncMock()
+        with mock.patch.object(entry.time, "time", return_value=1000):
+            await worker.back_off_login("limit")
+        worker.kv_put.assert_awaited_once_with(entry.TOKEN_BACKOFF_KEY, "limit", 240)
+        self.assertEqual(entry.MEMO["backoff_until"], 1240)
+        self.assertLess(entry.LOGIN_LIMIT_BACKOFF_SECONDS, entry.notify.BLIND_AFTER_SECONDS)
+        await worker.back_off_login()  # bad credentials still wait the full 15 minutes
+        worker.kv_put.assert_awaited_with(entry.TOKEN_BACKOFF_KEY, "1", entry.TOKEN_BACKOFF_SECONDS)
+
+    async def test_a_limit_code_on_data_is_not_taken_for_an_auth_error(self):
+        worker = self.worker({entry.TOKEN_KEY: "cached"})
+        del worker.deye_reading
+        refused = {"success": False, "code": "2101010", "msg": "token quota exceeded"}
+        worker.deye_post = mock.AsyncMock(return_value=(200, refused))
+        self.assertEqual((await self.reading_at(worker, 1000)).problem[0], "limit")
+        self.assertEqual(worker.deye_post.await_count, 1)  # no fresh login on a limit
+        self.assertNotIn(entry.TOKEN_BACKOFF_KEY, worker.env.STATE.data)
 
     async def test_http_429_on_data_is_a_limit(self):
         worker = self.worker({entry.TOKEN_KEY: "cached"})
@@ -1149,13 +1182,15 @@ class DeyeLimitTest(EntryTestCase):
         self.assertEqual((await self.reading_at(worker, 1360)).problem[0], "api")
         self.assertNotIn(entry.LIMIT_BACKOFF_KEY, worker.env.STATE.data)
 
-    async def test_a_refusal_inside_the_window_is_not_counted_again(self):
+    async def test_a_refusal_in_the_early_start_slack_waits_longer(self):
         latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})
         worker = self.limited_worker(latest)
         await self.reading_at(worker, 1000)  # count 1, until 1120
-        await self.reading_at(worker, 1116)  # within the early-start slack: a concurrent call
+        await self.reading_at(worker, 1116)  # a cron run starting early: refused again
         self.assertEqual(latest.await_count, 2)
-        self.assertTrue(worker.env.STATE.data[entry.LIMIT_BACKOFF_KEY].startswith("1|1120"))
+        self.assertTrue(worker.env.STATE.data[entry.LIMIT_BACKOFF_KEY].startswith("2|1356"))
+        await self.reading_at(worker, 1176)  # the 4-minute pause, not another call
+        self.assertEqual(latest.await_count, 2)
 
     async def test_a_network_error_keeps_the_count(self):
         latest = mock.AsyncMock(return_value={"success": False, "code": "1001001"})

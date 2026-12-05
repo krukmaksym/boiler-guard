@@ -50,8 +50,9 @@ Every minute:
      stayed in the "on" range for `VOLTAGE_COOLDOWN_SECONDS` (300 s); any dip restarts
      the wait. This covers outages too, since a short outage and reconnect flaps the
      boiler the same way. The wait is counted on the inverter's upload times, from the
-     first reading back in range to the latest one, not on the Worker's clock: delayed
-     data can't stand in for minutes nobody saw, and a stalled upload stops the wait.
+     first reading back in range to the latest one, not on the Worker's clock, and it
+     starts again after a gap of more than 3 minutes between uploads (one missed upload
+     is fine): late or missing data never stands in for minutes nobody saw.
 3. If the desired state is unchanged since the last run, stop. No Shelly call
    (except for 3 minutes after an admin's manual off, see
    [`/boiler`](#controlling-the-boiler-boiler-admin-only)).
@@ -95,8 +96,9 @@ the Worker's memory, and notification state is neither read nor overwritten.
   Ideally use a Shelly account that holds only this plug: the key can't be scoped.
 - Outbound requests time out after 15 s and never follow redirects.
 - A failed Deye login backs off for 15 minutes (no account lockout from retry loops),
-  and so does a fresh token that Deye refuses right away, or a login Deye refuses for a
-  rate or quota limit (the alerts then name the limit). Deye's own outages don't:
+  and so does a fresh token that Deye refuses right away. A login Deye refuses for a
+  rate or quota limit waits 4 minutes instead, under the "no data" alert and the
+  fail-safe, and the alerts name the limit. Deye's own outages don't pause logins:
   HTTP 5xx and its server-fault codes `3201001`/`3501004` (sent as HTTP 200) are retried
   on the next run, so a Deye hiccup at token refresh doesn't blind the guard for 15 minutes.
 - Secrets are never logged. `.prod.vars`, `.dev.vars` and `.wrangler/` are git-ignored,

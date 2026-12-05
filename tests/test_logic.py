@@ -236,6 +236,26 @@ class CooldownTest(unittest.TestCase):
         self.assertEqual(logic.cooldown_left(NOW + 999, NOW, 600), 600)  # clock skew: capped
         self.assertEqual(logic.cooldown_left(None, NOW, 0), 0)
 
+    def test_parse_pending(self):
+        self.assertEqual(logic.parse_pending("100.5|160"), (100.5, 160.0))
+        self.assertEqual(logic.parse_pending("100"), (100.0, 100.0))  # saved before "first|last"
+        for bad in (None, "", "garbage", "1|x", "1|2|3"):
+            self.assertIsNone(logic.parse_pending(bad))
+
+    def test_track_cooldown(self):
+        start = logic.track_cooldown(None, NOW, 300)
+        self.assertEqual(start, ((NOW, NOW), 300))
+        self.assertEqual(logic.track_cooldown((NOW, NOW + 120), NOW + 190, 300), ((NOW, NOW + 190), 110))
+        self.assertEqual(logic.track_cooldown((NOW, NOW + 240), NOW + 300, 300), ((NOW, NOW + 300), 0))
+        # An older upload than the last one seen adds nothing.
+        self.assertEqual(logic.track_cooldown((NOW, NOW + 240), NOW + 100, 300), ((NOW, NOW + 240), 60))
+        # A gap over COOLDOWN_MAX_GAP_SECONDS went unseen: the wait starts again.
+        gap = logic.COOLDOWN_MAX_GAP_SECONDS
+        self.assertEqual(logic.track_cooldown((NOW, NOW + 60), NOW + 60 + gap, 300)[1], 60)  # just within
+        late = NOW + 61 + gap
+        self.assertEqual(logic.track_cooldown((NOW, NOW + 60), late, 300), ((late, late), 300))
+        self.assertEqual(logic.track_cooldown(None, NOW, 0)[1], 0)
+
     def test_parse_time(self):
         self.assertEqual(logic.parse_time("1800000000.5"), 1800000000.5)
         for bad in (None, "", "garbage", "nan", "inf"):
