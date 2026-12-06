@@ -856,13 +856,14 @@ class Default(WorkerEntrypoint):
             log(f"off episode not recorded: {type(exc).__name__}")
 
     async def off_closed_since(self):
-        """When the admin last closed an off episode with ✅, or None. Never raises: a
-        store error leaves the episode open for the next run."""
+        """When the admin last closed an off episode with ✅, or None. A store error
+        raises: going on without the record would ask Shelly and take a plug switched
+        off by hand after the ✅ for the precautionary switch-off, so the run fails
+        instead, "error" stays, and the next run checks again."""
+        value = await self.state_get(OFF_CLOSED_KEY)
         try:
-            value = await self.state_get(OFF_CLOSED_KEY)
             return float(value) if value else None
-        except Exception as exc:
-            log(f"off episode record unreadable: {type(exc).__name__}")
+        except ValueError:
             return None
 
     async def flush(self, state, before, messages):
@@ -1316,8 +1317,9 @@ class Default(WorkerEntrypoint):
           dropped without asking Shelly: a plug off now is by hand.
         A dip the failed runs saw restarts a cooldown wait by itself (unseen_dip, see
         check), so a failure with the voltage in range all along doesn't. An admin hold
-        (on:held) needs nothing: it keeps the plug off anyway. Shelly offline raises, so
-        "error" stays and the next run checks again."""
+        (on:held) needs nothing: it keeps the plug off anyway. Shelly offline raises, and
+        so does a store error reading the ✅ record, so "error" stays and the next run
+        checks again."""
         if "error" not in state or saved != logic.ON or "off_since" not in state:
             return saved, previous
         closed = await self.off_closed_since()
@@ -1370,6 +1372,7 @@ class Default(WorkerEntrypoint):
                 f"no trustworthy grid reading ({problem[1]}); "
                 + ("fail-safe off" if due else "leaving plug as is")
             )
+            failed = None  # recovery's error, raised after the fail-safe
             if "error" in state:
                 # The store may answer again while Deye has no reading: fix what the
                 # failed runs couldn't save before this run clears "error".
@@ -1378,9 +1381,14 @@ class Default(WorkerEntrypoint):
                 except Exception:
                     readable = None  # still down: the fail-safe or the hold check fails below
                 if readable is not None:
-                    await self.recover_after_error(state, secrets, channel, run, *readable)
+                    try:
+                        await self.recover_after_error(state, secrets, channel, run, *readable)
+                    except Exception as exc:
+                        failed = exc  # raised below: the fail-safe must not wait for it
             if not (due and await self.blind_switch_off(secrets, channel, state, outbox, run, blind_for)):
                 await self.enforce_hold(secrets, channel, run)  # switching off is always safe
+            if failed is not None:
+                raise failed  # "error" stays, so the next run checks again
             return
         if logic.desired_state(voltage, logic.OFF, **thresholds, disconnected=disconnected) != logic.ON:
             # A dip restarts a cooldown wait. Noted before anything here can fail, and

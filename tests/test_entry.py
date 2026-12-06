@@ -1382,6 +1382,52 @@ class UnreadableStoreTest(EntryTestCase):
         await self.step(worker, state, 2, 230.0, down=False)
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
+    def unreadable_record(self, worker):
+        """Only the ✅ record can't be read (both attempts); the rest of the store answers."""
+        real = worker.env.PLUG.object.get_value
+
+        async def get_value(key):
+            if key == entry.OFF_CLOSED_KEY:
+                raise RuntimeError("Network connection lost.")
+            return await real(key)
+
+        worker.env.PLUG.object.get_value = get_value
+        return real
+
+    async def test_an_unreadable_admin_on_record_fails_the_run_instead_of_asking_shelly(self):
+        # Without the record a hand switch-off after the ✅ would look like the
+        # precautionary one and be switched back on: the run fails and checks again.
+        worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
+        worker.env.STATE.data[entry.NOTIFY_KEY] = json.dumps({"off_since": self.now - 600})
+        await worker.apply_control(logic.ON, {"voltage": 230.0, "desired": logic.ON})
+        self.plug = logic.OFF  # switched off by hand after the ✅
+        self.switched.clear()
+        state = {"off_since": self.now - 600, "error": {"sig": "x", "at": self.now}}
+        self.unreadable_record(worker)
+        self.at(worker, 2)
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            with self.assertRaises(RuntimeError):
+                await worker.check(state, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)  # not taken for a switch-off
+        await self.step(worker, state, 3, 230.0, down=False)  # the record answers again
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+        self.assertEqual((self.plug, self.switched), (logic.OFF, []))
+
+    async def test_a_failed_recovery_does_not_hold_up_the_no_data_fail_safe(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {
+            "off_since": self.now - 3600,
+            "error": {"sig": "x", "at": self.now},
+            "blind_since": self.now - 1000,  # past BLIND_OFF_SECONDS
+        }
+        self.unreadable_record(worker)
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            with self.assertRaises(RuntimeError):  # the recovery's error, after the fail-safe
+                await worker.check(state, [], {})
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+
     async def test_the_recovered_switch_off_reaches_the_timeline(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         await worker.track(boiler={"state": logic.ON, "certain": True, "wh": 100.0})

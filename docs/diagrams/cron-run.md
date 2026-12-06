@@ -19,10 +19,11 @@ flowchart TD
     store -->|no| clear{Reading clearly off?}
     clear -->|yes| precaution["Switch off as a precaution; tell the family once"]
     clear -->|no| storeRetry[Alert; switch nothing, retry next run]
-    store -->|yes| failed{Previous run failed?}
+    store -->|yes| failed{"Previous run failed, saved on, outage announced, no ✅ since?"}
     failed -->|yes| ask["Shelly /device/status: is the plug still on?"]
     ask -->|"on: keep on"| plan
     ask -->|"off: save off:cooldown"| cooldown[The boiler waits out the cooldown]
+    ask -->|"offline: fail the run"| storeRetry
     failed -->|no| plan
     cooldown --> plan
     plan["plan(saved state, desired, admin hold, cooldown)"]
@@ -58,10 +59,18 @@ flowchart TD
 ```
 
 Shelly is asked about a previous failure only when the saved state still says
-`on` while an off episode was announced. A plug switched off by hand announces
-nothing, so it stays off. The recovery check also restarts a cooldown that a
-failed run saw dip, and a store that is down only on some runs is handled the
-same way each time it answers. It runs on the no-data path too, so a switch-off
-a failed run couldn't save is fixed as soon as the store answers, even while
-Deye has no fresh reading. A switch-off is announced before its state is saved,
-so failing to save it doesn't lose the off episode the recovery check goes by.
+`on` while an off episode was announced, and no admin ✅ has ended that episode
+since (the ✅ time is kept in the Durable Object). A plug switched off by hand
+announces nothing, so it stays off. If Shelly is offline, or the ✅ time can't be
+read, the run fails and the next one checks again. A store that is down only on
+some runs is handled the same way each time it answers.
+
+The check runs on the no-data path too, so a switch-off a failed run couldn't
+save is fixed as soon as the store answers, even while Deye has no fresh
+reading; the fail-safe still runs before a failed check fails the run. A
+switch-off is announced before its state is saved, so failing to save it doesn't
+lose the off episode the check goes by.
+
+A cooldown starts again after a dip, including one a failed run saw: the dip is
+noted before anything in the run can fail. A failed run with the voltage in
+range all along doesn't restart it; its minutes just aren't counted.
