@@ -104,6 +104,8 @@ jobs:
           scripts/retry.sh python -m pip install --group dev
       - name: npm audit
         run: scripts/retry.sh npm audit --audit-level=high
+      - name: Markdown lint
+        run: npx --no-install markdownlint-cli2
       - name: Bundle without deploying
         run: scripts/retry.sh pywrangler deploy --env="" --dry-run --outdir dist
 
