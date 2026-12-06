@@ -1405,16 +1405,19 @@ class Default(WorkerEntrypoint):
 
         try:
             saved, previous = await self.saved_desired()
+            saved, previous = await self.recover_after_error(state, secrets, channel, run, saved, previous)
         except Exception as exc:
             # Switching off must never depend on the saved state: it is always safe.
-            # With no previous state, desired_state says OFF only for a clear off
-            # reading (below OFF_VOLTAGE, above HIGH_OFF_VOLTAGE, or relay Break). In
-            # range or in the hysteresis band, re-raise: switching on needs the store
-            # and the cooldown, so it waits for the object to answer. Either way the
-            # original error is raised, so the error alert keeps one signature for the
-            # whole outage (hourly); the switch notice says what happened to the boiler.
-            # That notice (off_since) and the error are what the first run that reads
-            # the store goes by to fix the saved "on" (see recover_after_error).
+            # This covers an unreadable store and a recovery that couldn't finish (the
+            # ✅ record unreadable, or Shelly offline). With no previous state,
+            # desired_state says OFF only for a clear off reading (below OFF_VOLTAGE,
+            # above HIGH_OFF_VOLTAGE, or relay Break). In range or in the hysteresis
+            # band, re-raise: switching on needs the store and the cooldown, so it waits
+            # for the object to answer. Either way the original error is raised, so the
+            # error alert keeps one signature for the whole outage (hourly); the switch
+            # notice says what happened to the boiler. That notice (off_since) and the
+            # error are what the first run that reads the store goes by to fix the saved
+            # "on" (see recover_after_error).
             desired = logic.desired_state(voltage, None, **thresholds, disconnected=disconnected)
             if desired != logic.OFF:
                 if desired == logic.ON and "off_since" in state:
@@ -1452,7 +1455,6 @@ class Default(WorkerEntrypoint):
                     )
                 )
             raise
-        saved, previous = await self.recover_after_error(state, secrets, channel, run, saved, previous)
         if "unseen_dip" in state:
             # This run's dip, or one a failed run saw: the wait starts again.
             if saved == COOLDOWN_OFF:

@@ -1428,6 +1428,20 @@ class UnreadableStoreTest(EntryTestCase):
         self.assertEqual(self.switched, [logic.OFF])
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
+    async def test_a_grid_loss_switches_off_even_when_the_admin_on_record_is_unreadable(self):
+        # The recovery check can't read the ✅ record, but switching off must not wait
+        # for it: a clear off reading still switches the plug off and tells the family.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {"off_since": self.now - 600, "error": {"sig": "x", "at": self.now}}
+        self.unreadable_record(worker)
+        self.at(worker, 1, voltage=0.0)
+        outbox = []
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            with self.assertRaises(RuntimeError):  # the store's own error stands
+                await worker.check(state, outbox, {})
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in outbox if m))
+
     async def test_the_recovered_switch_off_reaches_the_timeline(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         await worker.track(boiler={"state": logic.ON, "certain": True, "wh": 100.0})

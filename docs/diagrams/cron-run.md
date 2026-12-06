@@ -23,7 +23,7 @@ flowchart TD
     failed -->|yes| ask["Shelly /device/status: is the plug still on?"]
     ask -->|"on: keep on"| plan
     ask -->|"off: save off:cooldown"| cooldown[The boiler waits out the cooldown]
-    ask -->|"offline: fail the run"| storeRetry
+    ask -->|"offline / ✅ record unreadable"| clear
     failed -->|no| plan
     cooldown --> plan
     plan["plan(saved state, desired, admin hold, cooldown)"]
@@ -62,8 +62,10 @@ Shelly is asked about a previous failure only when the saved state still says
 `on` while an off episode was announced, and no admin ✅ has ended that episode
 since (the ✅ time is kept in the Durable Object). A plug switched off by hand
 announces nothing, so it stays off. If Shelly is offline, or the ✅ time can't be
-read, the run fails and the next one checks again. A store that is down only on
-some runs is handled the same way each time it answers.
+read, the recovery fails and the run falls back to the same safe-off handling as
+an unreadable store: a clear off reading still switches the boiler off as a
+precaution, otherwise nothing switches and the next run checks again. A store
+that is down only on some runs is handled the same way each time it answers.
 
 The check runs on the no-data path too, so a switch-off a failed run couldn't
 save is fixed as soon as the store answers, even while Deye has no fresh
