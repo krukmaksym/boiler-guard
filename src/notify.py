@@ -282,8 +282,10 @@ def on_switch_failed(state, desired, resume=False):
 
 
 def on_resumed(state):
-    """The switch-on after the admin's hold succeeded: a later failure is news again."""
+    """The switch-on after the admin's hold succeeded: a later failure is news again,
+    and no off episode is left open (off_since would read as one still being told)."""
     state.pop("switch_failed", None)
+    state.pop("off_since", None)
 
 
 def on_switched(
@@ -421,19 +423,22 @@ def on_back(state, voltage, now, cooldown_minutes, held=False):
     return back_message(voltage, lasted, cooldown_minutes, cause, held)
 
 
-def on_back_but_low(state, voltage, now, on_at=210.0, high_on=255.0, cooldown_minutes=0):
+def on_back_but_low(state, voltage, now, on_at=210.0, high_on=255.0, cooldown_minutes=0, outage_end=None):
     """After an outage the grid is back, but its voltage keeps the boiler off (below
     on_at, or above high_on). Say so at once instead of staying silent until the
     voltage reaches the window, and count the outage only up to now: from here the
     wait is a voltage problem, and on_back later says how long that lasted. Once per
-    episode; nothing when the switch-off was for voltage or the relay already."""
+    episode; nothing when the switch-off was for voltage or the relay already.
+    outage_end: when the outage ended, if it was seen earlier (while the store was
+    down); the low-voltage episode still starts now, when the reading is low."""
     if state.get("back_notified"):  # a dip after "back" only restarts the wait, silently
         return None
     if any(state.get(flag) for flag in ("low_voltage", "high_voltage", "relay_voltage")):
         return None
     high = voltage > high_on
     since = state.get("off_since")
-    lasted = now - since if since is not None else None
+    ended = now if outage_end is None else outage_end
+    lasted = ended - since if since is not None else None
     came = "Світло повернулося"
     if state.pop("blind_off", False):
         # Off for lack of data, not an outage: nothing "returned", no "Світла не було".

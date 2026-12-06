@@ -17,7 +17,7 @@ flowchart LR
         notify["notify.py<br/>alert texts, dedup"]
         bot["bot.py<br/>/status, /boiler, /help"]
         webhook["webhook.py<br/>request checks"]
-        DO[("PlugState Durable Object<br/>desired state, admin hold,<br/>cooldown wait")]
+        DO[("PlugState Durable Object<br/>desired state, admin hold,<br/>cooldown wait, last ✅ time")]
         KV[("STATE KV<br/>Deye token, alert state,<br/>Telegram offset")]
     end
 

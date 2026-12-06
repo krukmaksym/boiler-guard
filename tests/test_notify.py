@@ -103,6 +103,15 @@ class SwitchTest(unittest.TestCase):
         on = notify.on_switched(state, "off", "on", 212.0, switched=True, now=T0 + 40 * 60)
         self.assertIn("Низька напруга трималася 40 хв.", on)
 
+    def test_back_but_low_counts_the_outage_to_its_end_but_starts_low_now(self):
+        # The grid came back while the store was down (outage_end), then sagged: the
+        # outage is counted only to outage_end, while the low-voltage episode starts
+        # with this reading, not back when the grid first returned.
+        state = {"off_since": T0}
+        message = notify.on_back_but_low(state, 206.0, T0 + 60 * 60, outage_end=T0 + 10 * 60)
+        self.assertIn("Світла не було 10 хв.", message)
+        self.assertEqual(state["off_since"], T0 + 60 * 60)
+
     def test_high_voltage_off_and_back(self):
         state = {}
         off = notify.on_switched(state, "on", "off", 268.4, switched=True, now=T0, cooldown_minutes=10)
@@ -246,6 +255,14 @@ class ErrorTest(unittest.TestCase):
         self.assertIsNotNone(notify.on_error(state, "ApiError:y", "y", T0 + 120 + 3600))
         self.assertEqual(notify.on_success(state), notify.RECOVERED_MESSAGE)
         self.assertIsNone(notify.on_success(state))
+
+
+class ResumedTest(unittest.TestCase):
+    def test_a_resume_closes_the_off_episode(self):
+        # After the admin's ✅ the boiler is on: no outage is still being told.
+        state = {"switch_failed": "on", "off_since": T0}
+        notify.on_resumed(state)
+        self.assertEqual(state, {})
 
 
 class WebhookSecretTest(unittest.TestCase):
