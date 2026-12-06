@@ -1263,6 +1263,23 @@ class UnreadableStoreTest(EntryTestCase):
         self.assertEqual(self.switched, [logic.OFF])
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
+    async def test_a_retried_read_uses_a_fresh_stub(self):
+        # A stub can stay broken after "Network connection lost.", so the retry must
+        # ask the namespace for a new one instead of reusing the failed stub.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        real, calls = worker.env.PLUG.object.get_value, []
+
+        async def flaky(key):
+            calls.append(key)
+            if len(calls) == 1:
+                raise RuntimeError("Network connection lost.")
+            return await real(key)
+
+        worker.env.PLUG.object.get_value = flaky
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            self.assertEqual(await worker.state_get(entry.DESIRED_KEY), logic.ON)
+        self.assertEqual(len(worker.env.PLUG.names), 2)  # one stub per attempt
+
     async def test_a_saved_on_closes_the_off_episode(self):
         # The admin's ✅ during a wait saves "on" without the notify state: the next run
         # closes the episode, so a later failed run doesn't take a plug switched off by

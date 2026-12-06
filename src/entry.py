@@ -423,10 +423,11 @@ class Default(WorkerEntrypoint):
             value = await plug.get_value(key)
         except Exception as exc:
             # Seen in production: "Network connection lost." on a single read, the next
-            # read fine. One retry keeps such a blip from failing the whole run.
+            # read fine. One retry keeps such a blip from failing the whole run. The
+            # retry gets a fresh stub: a stub can stay broken after such an error.
             log(f"plug state read failed ({type(exc).__name__}); retrying once")
             await asyncio.sleep(0.5)
-            value = await plug.get_value(key)
+            value = await self.plug().get_value(key)
         return value if isinstance(value, str) and value else None
 
     async def state_put(self, key, value, ttl=None):
