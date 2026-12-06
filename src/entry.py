@@ -119,6 +119,20 @@ def log(message):
     print(f"boiler-guard: {message}")
 
 
+def not_worth_retrying(exc):
+    """True when Durable Objects mark the error as one to leave alone: an overloaded
+    object rejects a retry because it only adds load, and .retryable False means the
+    runtime already tried and gave up. A plain Python exception carries neither, so
+    it is retried as before."""
+    try:
+        if getattr(exc, "overloaded", False):
+            return True
+        retryable = getattr(exc, "retryable", None)
+        return retryable is not None and not retryable
+    except Exception:  # a JsProxy whose properties can't be read: retry as before
+        return False
+
+
 # The plug state is kept in one Durable Object instead of KV: KV is eventually
 # consistent (a read elsewhere can return a value up to ~60 s old), which could end
 # the cooldown early or miss an admin's hold. Everything else stays in KV.
@@ -424,7 +438,10 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             # Seen in production: "Network connection lost." on a single read, the next
             # read fine. One retry keeps such a blip from failing the whole run. The
-            # retry gets a fresh stub: a stub can stay broken after such an error.
+            # retry gets a fresh stub: a stub can stay broken after such an error. An
+            # error the runtime marks as not worth retrying (an overload) is raised.
+            if not_worth_retrying(exc):
+                raise
             log(f"plug state read failed ({type(exc).__name__}); retrying once")
             await asyncio.sleep(0.5)
             value = await self.plug().get_value(key)
@@ -1448,10 +1465,11 @@ class Default(WorkerEntrypoint):
             tracked, wait_left = logic.track_cooldown(pending, seen, cooldown, self.max_data_age(), now)
             back_since, stable_since = tracked.arrived, tracked.counting  # this clock, like the switch-off
         step = logic.plan(saved, desired, held, wait_left)  # what to do: all the rest is doing it
+        seen_back = None
         if not (step.action == logic.WAIT and pending is None):
             # Only a new wait tells the return; kept until then, so a run that fails
             # before it doesn't lose when the grid came back while the store was down.
-            state.pop("seen_back", None)
+            seen_back = state.pop("seen_back", None)
 
         if step.action == logic.WAIT:
             if tracked != pending:  # a new upload: about one write a minute while waiting
@@ -1520,7 +1538,7 @@ class Default(WorkerEntrypoint):
             await self.enforce_hold(secrets, channel, run)
             return
         if desired == logic.OFF and saved == COOLDOWN_OFF:  # the wait was cleared above (unseen_dip)
-            outbox.append(self.still_off_alert(state, voltage, relay_state, thresholds, cooldown))
+            outbox.append(self.still_off_alert(state, voltage, relay_state, thresholds, cooldown, seen_back))
         elif desired == logic.OFF and saved == logic.OFF:
             await self.state_put(DESIRED_KEY, COOLDOWN_OFF)  # switched off before the cooldown existed
         if step.action == logic.KEEP:
@@ -1560,8 +1578,8 @@ class Default(WorkerEntrypoint):
 
         if held:
             await self.state_put(DESIRED_KEY, HELD_ON)
-        else:
-            await self.state_put(DESIRED_KEY, COOLDOWN_OFF if desired == logic.OFF else desired)
+        elif desired == logic.ON:
+            await self.state_put(DESIRED_KEY, desired)
         if saved == COOLDOWN_OFF and desired == logic.ON:
             await self.clear_on_pending()
         if resume:
@@ -1582,10 +1600,17 @@ class Default(WorkerEntrypoint):
                 disconnected=relay_state,
             )
         )
+        if not held and desired == logic.OFF:
+            # Saved after the alert on purpose: off_since must be in the notify state
+            # even when saving the switch-off fails, or the next run that reads the
+            # store takes the plug being off for a manual one and switches it back on
+            # (see recover_after_error).
+            await self.state_put(DESIRED_KEY, COOLDOWN_OFF)
 
-    def still_off_alert(self, state, voltage, relay_state, thresholds, cooldown):
+    def still_off_alert(self, state, voltage, relay_state, thresholds, cooldown, seen_back=None):
         """The boiler is off and this reading keeps it off: the message that is news
-        to the family, if any (each is told once; see the notify functions)."""
+        to the family, if any (each is told once; see the notify functions). seen_back:
+        when the grid was first seen back while the store was down, if it was."""
         now, minutes = time.time(), round(cooldown / 60)
         disconnected = relay_state is True
         condition = logic.grid_condition(voltage, thresholds["off_below"], thresholds["high_off"])
@@ -1601,10 +1626,12 @@ class Default(WorkerEntrypoint):
         if disconnected:
             return notify.on_lost_again(state, voltage, now, "relay", minutes)
         # Grid present, but outside the switch-on window (e.g. 196 V after an outage).
+        # The outage ended when the grid was first seen back (seen_back), even if the
+        # store was down then; the low-voltage episode starts at that same time.
         return notify.on_back_but_low(
             state,
             voltage,
-            now,
+            seen_back if seen_back is not None else now,
             on_at=thresholds["on_at"],
             high_on=thresholds["high_on"],
             cooldown_minutes=minutes,

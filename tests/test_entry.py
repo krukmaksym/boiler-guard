@@ -1208,6 +1208,21 @@ class UnreadableStoreTest(EntryTestCase):
         told = await self.step(worker, state, 60, 230.0, down=False)
         self.assertTrue(any("Світла не було 10 хв" in m for m in told))
 
+    async def test_a_return_seen_before_a_low_reading_ends_the_outage(self):
+        # The grid was back at m10 (seen while the store was down), then sagged to
+        # 206 V: the "back but low" message must count the outage to m10, not the
+        # whole store outage.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=False)  # outage told, plug off
+        for minute in range(1, 10):
+            await self.step(worker, state, minute, 0.0, down=True)
+        await self.step(worker, state, 10, 230.0, down=True)  # grid back, seen
+        for minute in range(11, 60):
+            await self.step(worker, state, minute, 206.0, down=True)  # sagged, still down
+        told = await self.step(worker, state, 60, 206.0, down=False)
+        self.assertTrue(any("Світла не було 10 хв" in m for m in told))
+
     async def test_a_new_outage_while_the_store_is_down_is_told(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         state = {}
@@ -1279,6 +1294,43 @@ class UnreadableStoreTest(EntryTestCase):
         with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
             self.assertEqual(await worker.state_get(entry.DESIRED_KEY), logic.ON)
         self.assertEqual(len(worker.env.PLUG.names), 2)  # one stub per attempt
+
+    async def test_errors_marked_not_retryable_are_not_retried(self):
+        # An overloaded object only gets busier, and .retryable False means the runtime
+        # has already given up: one attempt, no sleep, no second stub.
+        for flag, value in (("overloaded", True), ("retryable", False)):
+            with self.subTest(flag=flag):
+                worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+                error = RuntimeError("do not retry")
+                setattr(error, flag, value)
+                worker.env.PLUG.object.get_value = mock.AsyncMock(side_effect=error)
+                sleep = mock.AsyncMock()
+                with mock.patch.object(entry.asyncio, "sleep", sleep):
+                    with self.assertRaises(RuntimeError):
+                        await worker.state_get(entry.DESIRED_KEY)
+                self.assertEqual(len(worker.env.PLUG.names), 1)
+                sleep.assert_not_awaited()
+
+    async def test_a_switch_off_the_store_cannot_save_is_recovered(self):
+        # The plug is switched off, but saving that fails. off_since must already be in
+        # the notify state (the announcement comes first), so the next run that reads
+        # the store finds the plug off and saves the cooldown switch-off. Without it the
+        # saved "on" would stay and the guard would think the boiler is on.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        put = worker.env.PLUG.object.put_value
+        worker.env.PLUG.object.put_value = mock.AsyncMock(side_effect=RuntimeError("write failed"))
+        told = await self.step(worker, state, 0, 0.0, down=False)
+        worker.env.PLUG.object.put_value = put
+        self.assertIsInstance(self.failed, RuntimeError)
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertIn("off_since", state)
+        self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in told))
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)  # nothing was saved
+        # The store answers again while Deye has no reading: the saved state is fixed.
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
+        await worker.check(state, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
     async def test_a_saved_on_closes_the_off_episode(self):
         # The admin's ✅ during a wait saves "on" without the notify state: the next run

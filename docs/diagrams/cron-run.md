@@ -34,9 +34,13 @@ flowchart TD
     online -->|no| retry[Alert; save nothing, retry next run]
     online -->|yes| differs{Real state differs from target?}
     differs -->|yes| control[Shelly /device/relay/control]
-    differs -->|no| save
-    control --> save[Save desired state in PlugState]
-    save --> alert[Queue grid alert]
+    differs -->|no| turningOff{Switching off?}
+    control --> turningOff
+    turningOff -->|yes| alert[Queue switch-off alert]
+    alert --> saveOff[Save desired state in PlugState]
+    saveOff --> send
+    turningOff -->|no| saveOn[Save desired state in PlugState]
+    saveOn --> onAlert[Queue switch-on alert]
 
     leave --> hold["Within 3 min of admin's off: make sure plug is off"]
     wait --> hold
@@ -47,7 +51,7 @@ flowchart TD
     storeRetry --> send
     hold --> send
     retry --> send
-    alert --> send[Send queued Telegram alerts]
+    onAlert --> send[Send queued Telegram alerts]
     send --> mode{Webhook mode?}
     mode -->|no| poll[getUpdates; answer commands and buttons]
     mode -->|yes| check[Hourly getWebhookInfo check]
@@ -59,4 +63,5 @@ nothing, so it stays off. The recovery check also restarts a cooldown that a
 failed run saw dip, and a store that is down only on some runs is handled the
 same way each time it answers. It runs on the no-data path too, so a switch-off
 a failed run couldn't save is fixed as soon as the store answers, even while
-Deye has no fresh reading.
+Deye has no fresh reading. A switch-off is announced before its state is saved,
+so failing to save it doesn't lose the off episode the recovery check goes by.

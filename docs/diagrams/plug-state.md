@@ -29,5 +29,7 @@ stateDiagram-v2
 After a failed run, the first run that reads the store asks Shelly whether a
 switch-off from that failure went unsaved: a plug found off while the saved
 state still says `on`, and an off episode was announced, moves to
-`off:cooldown`, so the boiler returns by the usual path. A plug switched off by
-hand announces nothing, so it is left off.
+`off:cooldown`, so the boiler returns by the usual path. The announcement comes
+before the switch-off's state is saved, so a save that failed still leaves the
+off episode to go by. A plug switched off by hand announces nothing, so it is
+left off.
