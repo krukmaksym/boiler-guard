@@ -11,12 +11,22 @@ flowchart TD
     read --> fresh{Fresh, trusted reading?}
 
     fresh -->|no| blind{"No data for BLIND_OFF_SECONDS?"}
-    blind -->|yes| failsafe[Fail-safe: switch plug off]
+    blind -->|yes| failsafe["Fail-safe: switch plug off (saved state or not)"]
     blind -->|no| leave[Leave plug as is]
 
     fresh -->|yes| desired["desired_state(): hysteresis + grid relay"]
-    desired --> plan["plan(saved state, desired, admin hold, cooldown)"]
-    plan -->|WAIT| wait[Count cooldown; tell family grid is back]
+    desired --> store{PlugState readable?}
+    store -->|no| clear{Reading clearly off?}
+    clear -->|yes| precaution["Switch off as a precaution; tell the family once"]
+    clear -->|no| storeRetry[Alert; switch nothing, retry next run]
+    store -->|yes| failed{Previous run failed?}
+    failed -->|yes| ask["Shelly /device/status: is the plug still on?"]
+    ask -->|"on: keep on"| plan
+    ask -->|"off: save off:cooldown"| cooldown[The boiler waits out the cooldown]
+    failed -->|no| plan
+    cooldown --> plan
+    plan["plan(saved state, desired, admin hold, cooldown)"]
+    plan -->|WAIT| wait["Count cooldown (a dip restarts it); tell family grid is back"]
     plan -->|KEEP| keep[No change]
     plan -->|APPLY| status[Shelly /device/status]
 
@@ -33,6 +43,8 @@ flowchart TD
     keep --> hold
 
     failsafe --> send
+    precaution --> send
+    storeRetry --> send
     hold --> send
     retry --> send
     alert --> send[Send queued Telegram alerts]
@@ -40,3 +52,9 @@ flowchart TD
     mode -->|no| poll[getUpdates; answer commands and buttons]
     mode -->|yes| check[Hourly getWebhookInfo check]
 ```
+
+Shelly is asked about a previous failure only when the saved state still says
+`on` while an off episode was announced. A plug switched off by hand announces
+nothing, so it stays off. The recovery check also restarts a cooldown that a
+failed run saw dip, and a store that is down only on some runs is handled the
+same way each time it answers.

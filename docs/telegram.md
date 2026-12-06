@@ -31,6 +31,12 @@ report grid changes, protection state and failures. Part of
 - Telegram updates can't reach the Worker, so the bot can't answer commands or
   buttons (see [Bot not answering](#bot-not-answering) below).
 
+Switching off never waits for the saved state, so a grid loss or the no-data
+fail-safe still switches the boiler off while the `PlugState` Durable Object is
+down. The usual switch-off message is sent once per outage, alongside the hourly
+error alert, and the switch-on follows after the store answers and the cooldown
+passes.
+
 Each event is sent once, not every minute. Messages go out only after the plug
 logic has run, with a 10 s timeout; a Telegram failure is logged and never
 affects the boiler. A message Telegram didn't take is kept (up to 20, for a day)

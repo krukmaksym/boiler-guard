@@ -92,6 +92,11 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
   loss or the no-data fail-safe switches the boiler off even when the `PlugState`
   Durable Object can't be read. Switching **on** still waits for the store and the
   cooldown.
+- The first run that reads the store after a failed run asks Shelly: a plug found
+  off while the saved state still says `on`, with an off notice already sent, is
+  saved as the cooldown switch-off, so the boiler returns by the usual path. A
+  plug switched off by hand in the Shelly app stays off. Plug-state reads are
+  retried once, so a single lost read doesn't fail the run.
 
 The Deye bearer token is cached in KV and refreshed automatically when it
 expires or is rejected. A KV outage doesn't stop the guard: the token is then
@@ -325,7 +330,7 @@ Actions are pinned to commit SHAs; Dependabot proposes updates as PRs.
 | Shelly Cloud | The plug can't be read or switched. Nothing is saved, so the next run retries, and a Telegram alert says so. |
 | Telegram | The plug logic is unaffected. Messages are queued (up to 20, for a day) and sent when Telegram is back. |
 | KV (`STATE`) | The Deye token is kept in memory, and notification state is neither read nor overwritten. Boiler control continues. |
-| The Durable Object | Switching off never needs the saved state, so a grid loss or the no-data fail-safe still switches the boiler off while the object is down, with the usual switch-off notice to the chat (once per outage) plus the error alert (hourly). Switching back on waits until the store answers: the first run that reads it after the failure asks Shelly, and a plug found off while the saved state still says "on" gets the usual cooldown. A cooldown already counting starts again if a failed run saw a dip; the failed runs' own minutes aren't counted. A single lost read is retried once before the run counts as failed. A boiler switched off by hand in the Shelly app is left off, unless an outage had just been announced. If KV was down too, the switch-off can't be seen afterwards, and the boiler stays off until the next grid change. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
+| The Durable Object | Switching off never needs the saved state, so a grid loss or the no-data fail-safe still switches the boiler off while the object is down, with the usual switch-off notice to the chat (once per outage) plus the error alert (hourly). Switching back on waits until the store answers: the first run that reads it after the failure asks Shelly, and a plug found off while the saved state still says "on" is saved as the cooldown switch-off, so the boiler returns only after the usual cooldown. A cooldown already counting starts again if a failed run saw a dip; the failed runs' own minutes aren't counted. A single lost read is retried once before the run counts as failed. A boiler switched off by hand in the Shelly app is left off, unless an outage had just been announced. If KV was down too, the switch-off can't be seen afterwards, and the boiler stays off until the next grid change. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
 | The cron itself | Nothing runs: no poll, no switch, no alert. Cloudflare can alert on a run that fails, never on one that didn't happen, so the plug keeps its last state until the cron returns and nothing reports the gap. |
 
 ### Telegram notifications (optional)

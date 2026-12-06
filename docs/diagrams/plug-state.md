@@ -25,3 +25,9 @@ stateDiagram-v2
         stay in range for the whole wait first.
     end note
 ```
+
+After a failed run, the first run that reads the store asks Shelly whether a
+switch-off from that failure went unsaved: a plug found off while the saved
+state still says `on`, and an off episode was announced, moves to
+`off:cooldown`, so the boiler returns by the usual path. A plug switched off by
+hand announces nothing, so it is left off.
