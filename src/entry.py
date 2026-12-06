@@ -1426,7 +1426,7 @@ class Default(WorkerEntrypoint):
                     state.setdefault("seen_back", now)
                 raise
             state.pop("seen_back", None)
-            log(f"plug state unreadable ({type(exc).__name__}); switching the boiler off as a precaution")
+            log(f"saved state unavailable ({type(exc).__name__}); switching the boiler off as a precaution")
             run["desired"] = desired
             actual = await self.precautionary_off(secrets, channel, run)
             if actual is None:
