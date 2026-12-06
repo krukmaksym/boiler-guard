@@ -34,13 +34,13 @@ flowchart TD
     online -->|no| retry[Alert; save nothing, retry next run]
     online -->|yes| differs{Real state differs from target?}
     differs -->|yes| control[Shelly /device/relay/control]
-    differs -->|no| turningOff{Switching off?}
-    control --> turningOff
-    turningOff -->|yes| alert[Queue switch-off alert]
-    alert --> saveOff[Save desired state in PlugState]
+    differs -->|no| desiredOff{Desired state off?}
+    control --> desiredOff
+    desiredOff -->|yes| alert[Queue switch-off alert]
+    alert --> saveOff[Save off:cooldown]
     saveOff --> send
-    turningOff -->|no| saveOn[Save desired state in PlugState]
-    saveOn --> onAlert[Queue switch-on alert]
+    desiredOff -->|no| saveOn[Save on, or on:held when held off]
+    saveOn --> onAlert["Queue the change alert (none on resume or the first run)"]
 
     leave --> hold["Within 3 min of admin's off: make sure plug is off"]
     wait --> hold

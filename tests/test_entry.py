@@ -1327,10 +1327,13 @@ class UnreadableStoreTest(EntryTestCase):
         self.assertIn("off_since", state)
         self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in told))
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)  # nothing was saved
-        # The store answers again while Deye has no reading: the saved state is fixed.
+        # The store answers again while Deye has no reading: the saved state is fixed,
+        # and the outage isn't announced a second time.
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
-        await worker.check(state, [], {})
+        outbox = []
+        await worker.check(state, outbox, {})
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+        self.assertFalse(any("Зникло світло" in m for m in outbox if m))
 
     async def test_a_saved_on_closes_the_off_episode(self):
         # The admin's ✅ during a wait saves "on" without the notify state: the next run
@@ -1348,7 +1351,8 @@ class UnreadableStoreTest(EntryTestCase):
 
     async def test_an_admin_on_closes_the_off_episode_before_the_store_can_fail(self):
         # The race the cron-side pop can't cover: ✅ saves "on", then the store fails
-        # before any successful run clears off_since. The press itself must close the
+        # before any successful run clears off_since. The press records it in the
+        # Durable Object (not in KV), and the first run that reads the store drops the
         # episode, so a hand switch-off during the outage isn't taken for a precautionary
         # one and switched back on.
         worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
@@ -1356,7 +1360,9 @@ class UnreadableStoreTest(EntryTestCase):
         await worker.apply_control(logic.ON, {"voltage": 230.0, "desired": logic.ON})
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
         self.assertEqual(self.plug, logic.ON)
-        self.assertNotIn("off_since", json.loads(worker.env.STATE.data[entry.NOTIFY_KEY]))
+        # The command path leaves the notify state alone; the record is in the store.
+        self.assertEqual(json.loads(worker.env.STATE.data[entry.NOTIFY_KEY]), {"off_since": self.now - 600})
+        self.assertEqual(worker.plug_data[entry.OFF_CLOSED_KEY], str(self.now))
         self.switched.clear()
         state = json.loads(worker.env.STATE.data[entry.NOTIFY_KEY])  # as scheduled() loads it
         await self.step(worker, state, 1, 230.0, down=True)  # store fails right after the press
@@ -1364,6 +1370,17 @@ class UnreadableStoreTest(EntryTestCase):
         await self.step(worker, state, 2, 230.0, down=False)  # store back
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
         self.assertEqual((self.plug, self.switched), (logic.OFF, []))  # left off, not switched on
+
+    async def test_an_old_admin_on_record_does_not_close_a_new_off_episode(self):
+        # A ✅ record must not close an episode that started after it, or a later
+        # voltage switch-off would be mistaken for a hand one.
+        worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
+        worker.env.STATE.data[entry.NOTIFY_KEY] = json.dumps({"off_since": self.now - 600})
+        await worker.apply_control(logic.ON, {"voltage": 230.0, "desired": logic.ON})
+        self.plug = logic.OFF  # switched off by hand after a new episode was told
+        state = {"off_since": self.now + 60, "error": {"sig": "x", "at": self.now}}
+        await self.step(worker, state, 2, 230.0, down=False)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
     async def test_the_recovered_switch_off_reaches_the_timeline(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)

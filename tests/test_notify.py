@@ -103,6 +103,15 @@ class SwitchTest(unittest.TestCase):
         on = notify.on_switched(state, "off", "on", 212.0, switched=True, now=T0 + 40 * 60)
         self.assertIn("Низька напруга трималася 40 хв.", on)
 
+    def test_back_but_low_counts_the_outage_to_its_end_but_starts_low_now(self):
+        # The grid came back while the store was down (outage_end), then sagged: the
+        # outage is counted only to outage_end, while the low-voltage episode starts
+        # with this reading, not back when the grid first returned.
+        state = {"off_since": T0}
+        message = notify.on_back_but_low(state, 206.0, T0 + 60 * 60, outage_end=T0 + 10 * 60)
+        self.assertIn("Світла не було 10 хв.", message)
+        self.assertEqual(state["off_since"], T0 + 60 * 60)
+
     def test_high_voltage_off_and_back(self):
         state = {}
         off = notify.on_switched(state, "on", "off", 268.4, switched=True, now=T0, cooldown_minutes=10)

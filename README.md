@@ -96,10 +96,13 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
   off while the saved state still says `on`, with an off episode already
   announced, is saved as the cooldown switch-off, so the boiler returns by the
   usual path. A switch-off is announced before its state is saved, so its own
-  failed save can't lose the off episode either. A plug switched off by hand in
-  the Shelly app stays off. Plug-state reads are retried once, so a single lost
-  read doesn't fail the run; an error marked as not worth retrying (an overloaded
-  object) is raised at once, since a retry only adds load.
+  failed save can't lose the off episode either. An admin's ✅ during the wait
+  ends that episode even if the store fails right after: the press records it in
+  the Durable Object, and the first run that reads the store again drops it. A
+  plug switched off by hand in the Shelly app stays off. Plug-state reads are
+  retried once, so a single lost read doesn't fail the run; an error marked as not
+  worth retrying (an overloaded object) is raised at once, since a retry only adds
+  load.
 
 The Deye bearer token is cached in KV and refreshed automatically when it
 expires or is rejected. A KV outage doesn't stop the guard: the token is then

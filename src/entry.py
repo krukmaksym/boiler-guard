@@ -71,6 +71,10 @@ MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = 
 # is undone). Outside this window the cron never touches Shelly unless grid changes.
 VERIFY_OFF_KEY = "state:verify_off"
 VERIFY_OFF_SECONDS = 180
+# When the admin's ✅ ended a cooldown, so the cron can close the off episode it
+# announced. Kept in the Durable Object alone: KV is eventually consistent, and the
+# command path must never rewrite the cron's notify state (see close_off_episode).
+OFF_CLOSED_KEY = "state:off_closed"
 NOTIFY_KEY = "state:notify"
 OFFSET_KEY = "telegram:offset"
 LAST_UPDATE_KEY = "telegram:last_update"  # webhook: highest update_id handled (replay guard)
@@ -136,7 +140,7 @@ def not_worth_retrying(exc):
 # The plug state is kept in one Durable Object instead of KV: KV is eventually
 # consistent (a read elsewhere can return a value up to ~60 s old), which could end
 # the cooldown early or miss an admin's hold. Everything else stays in KV.
-PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY})
+PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY})
 PLUG_OBJECT_NAME = "plug"  # one object per Worker: there is one plug
 MIGRATED_KEY = "migrated_from_kv"  # set once the KV values were copied over
 EXPIRES_SUFFIX = "|expires"  # epoch seconds after which a value counts as gone
@@ -839,28 +843,27 @@ class Default(WorkerEntrypoint):
         return state if isinstance(state, dict) else {}
 
     async def close_off_episode(self):
-        """The admin switched the boiler on: drop off_since from the notify state so a
-        later run that fails can't read a stale off episode as a precautionary switch-off
-        (recover_after_error). The cron also drops it on the next successful run that reads
-        saved "on"; this closes it at once, so a store outage right after the press can't
-        leave it open. Best effort, and only when the state can be read, so it never writes
-        over an unread one (see flush); every other key is kept as it was."""
+        """The admin switched the boiler on during a cooldown: remember when in the
+        Durable Object, so the cron can close the off episode it announced
+        (recover_after_error) without the command path rewriting the notify state. KV is
+        eventually consistent, and a write there could clobber a concurrent run's state
+        and queued alerts. The cron also closes the episode on the next successful run
+        that reads saved "on"; this covers a store outage right after the press. Best
+        effort: a failed write leaves it to that run."""
         try:
-            raw = await self.kv_get(NOTIFY_KEY)
+            await self.plug().put_value(OFF_CLOSED_KEY, str(time.time()), 0)
         except Exception as exc:
-            log(f"off episode not closed, notify state unreadable: {type(exc).__name__}")
-            return
+            log(f"off episode not recorded: {type(exc).__name__}")
+
+    async def off_closed_since(self):
+        """When the admin last closed an off episode with ✅, or None. Never raises: a
+        store error leaves the episode open for the next run."""
         try:
-            state = json.loads(raw or "{}")
-        except ValueError:
-            return
-        if not isinstance(state, dict) or "off_since" not in state:
-            return
-        state.pop("off_since", None)
-        try:
-            await self.kv_put(NOTIFY_KEY, json.dumps(state, sort_keys=True))
+            value = await self.state_get(OFF_CLOSED_KEY)
+            return float(value) if value else None
         except Exception as exc:
-            log(f"off episode not closed in KV: {type(exc).__name__}")
+            log(f"off episode record unreadable: {type(exc).__name__}")
+            return None
 
     async def flush(self, state, before, messages):
         """Send what earlier runs couldn't deliver, then this run's messages, in order.
@@ -1308,12 +1311,19 @@ class Default(WorkerEntrypoint):
           have switched the plug off. Shelly decides: a plug found off is saved as the
           cooldown switch-off, so the boiler returns by the usual path (a reading in
           range, then the cooldown); a plug found on keeps its "on". A plug switched off
-          by hand in the Shelly app tells nobody (no off_since), so it stays off.
+          by hand in the Shelly app tells nobody (no off_since), so it stays off. An
+          admin's ✅ after that episode ended it (OFF_CLOSED_KEY), so its off_since is
+          dropped without asking Shelly: a plug off now is by hand.
         A dip the failed runs saw restarts a cooldown wait by itself (unseen_dip, see
         check), so a failure with the voltage in range all along doesn't. An admin hold
         (on:held) needs nothing: it keeps the plug off anyway. Shelly offline raises, so
         "error" stays and the next run checks again."""
         if "error" not in state or saved != logic.ON or "off_since" not in state:
+            return saved, previous
+        closed = await self.off_closed_since()
+        if closed is not None and state["off_since"] <= closed:
+            # The admin's ✅ after that episode ended it: a plug off now is by hand.
+            state.pop("off_since", None)
             return saved, previous
         actual, plug_data = await self.read_plug(secrets, channel, run)
         if actual is None:
@@ -1627,14 +1637,15 @@ class Default(WorkerEntrypoint):
             return notify.on_lost_again(state, voltage, now, "relay", minutes)
         # Grid present, but outside the switch-on window (e.g. 196 V after an outage).
         # The outage ended when the grid was first seen back (seen_back), even if the
-        # store was down then; the low-voltage episode starts at that same time.
+        # store was down then; the low-voltage episode starts now, with this reading.
         return notify.on_back_but_low(
             state,
             voltage,
-            seen_back if seen_back is not None else now,
+            now,
             on_at=thresholds["on_at"],
             high_on=thresholds["high_on"],
             cooldown_minutes=minutes,
+            outage_end=seen_back,
         )
 
     def switch_alert(self, state, previous, desired, voltage, thresholds, cooldown, switched, **more):
