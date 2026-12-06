@@ -5,7 +5,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-want="$(node -p 'require("./package.json").devDependencies.wrangler')"
+want="$(node -p 'require("./package.json").dependencies.wrangler')"
 have="$(node -p 'require("./node_modules/wrangler/package.json").version' 2>/dev/null || true)"
 if [[ "$have" != "$want" ]]; then
   echo "wrangler $want isn't installed (found: ${have:-none}); run 'npm ci' first" >&2

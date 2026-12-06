@@ -130,7 +130,7 @@ Defaults as shipped in `wrangler.toml`:
 | `BATTERY_CAPACITY_KEY` | `BatteryRatedCapacity` | Battery capacity in Ah, for the time to 100%. |
 | `BATTERY_CURRENT_KEY` | `BatteryCurrent` | Battery current in A, negative while charging. |
 | `BATTERY_EMPTY_PERCENT` | `10` | "Shutdown" charge, for the off-grid time to empty. |
-| `BOILER_WATTS` | `1800` | Boiler power at 230 V while Shelly isn't heating now. |
+| `BOILER_WATTS` | `1800` | Rated heating power at 230 V, scaled by voltage squared; the `/status` heating time falls back to it while the plug isn't drawing power. |
 
 `TELEGRAM_IP_CHECK` is read but not set by default: set it to `off` to skip the
 webhook IP check. The test environment also sets `ENVIRONMENT`,
@@ -221,14 +221,16 @@ python3 -I scripts/deye_keys.py .prod.vars relay   # filter is optional
 - Secrets are never logged. `.prod.vars`, `.test.vars`, `.dev.vars` and
   `.wrangler/` are git-ignored, and a pre-commit hook refuses commits
   containing secret files or real secret values.
-- Dev dependencies are pinned to exact versions in `package.json` and
+- Dependencies are pinned to exact versions in `package.json` and
   `package-lock.json` and installed only by `npm ci`; scripts and CI call them
   with `npx --no-install`, so no unreviewed version is ever fetched. wrangler
   is the one that matters most: `pywrangler` calls `npx --yes wrangler`, which
   would download the latest wrangler if none is installed, so
   `scripts/deploy.sh` and `scripts/test-env.sh` refuse to run until `npm ci`
   has installed the pinned one (`scripts/check-wrangler.sh`). Run `npm ci`
-  before any `pywrangler` command.
+  before any `pywrangler` command. wrangler sits in `dependencies` and the docs
+  linter in `devDependencies`, so the deploy job installs wrangler's tree only
+  (`npm ci --omit=dev`), in the one job that holds the Cloudflare token.
 
 ## Setup and deploy
 
@@ -281,8 +283,12 @@ seeds `BEARER_TOKEN` into KV if set).
 | Lint | `ruff check`, `ruff format --check`, `shellcheck`, `actionlint` |
 | Unit tests | `unittest` on Python 3.12 and 3.13 |
 | Secret scan | `scripts/hooks/pre-commit --all` over every tracked file |
-| Build | `npm audit --audit-level=high`, `markdownlint-cli2`, `pywrangler deploy --dry-run` |
-| Deploy | only on push to `main`, only after all of the above pass |
+| Build | `npm audit --audit-level=high`, `pywrangler deploy --dry-run` |
+| Docs | `markdownlint-cli2` over `README.md` and `docs/` |
+| Deploy | only on push to `main`, only after lint, tests, secret scan and build pass |
+
+The docs lint is deliberately not in the deploy job's `needs`: a formatting slip
+in the README fails the PR but can't stop a code fix from shipping.
 
 The deploy job ships code and `[vars]` only. Worker Secrets are set once from
 your machine (`scripts/deploy.sh` / `scripts/upload-secrets.sh`) and are never
@@ -315,8 +321,8 @@ Actions are pinned to commit SHAs; Dependabot proposes updates as PRs.
 | Shelly Cloud | The plug can't be read or switched. Nothing is saved, so the next run retries, and a Telegram alert says so. |
 | Telegram | The plug logic is unaffected. Messages are queued (up to 20, for a day) and sent when Telegram is back. |
 | KV (`STATE`) | The Deye token is kept in memory, and notification state is neither read nor overwritten. Boiler control continues. |
-| The Durable Object | A failed write is read back and the run fails with the error alert, so the cooldown or an admin hold is never silently lost. |
-| The cron itself | Nothing runs. Only a Cloudflare alert on failed runs can notice; a log-based alert can't see a cron that never fired. |
+| The Durable Object | Every run that could switch the plug reads the saved state before it touches Shelly, so while the object is down no run reaches the plug: the error alert fires (once, then at most hourly) and the boiler keeps its last state. A grid loss in that time doesn't switch it off. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
+| The cron itself | Nothing runs: no poll, no switch, no alert. Cloudflare can alert on a run that fails, never on one that didn't happen, so the plug keeps its last state until the cron returns and nothing reports the gap. |
 
 ### Telegram notifications (optional)
 
@@ -424,9 +430,9 @@ python3 -m unittest discover -s tests -v
 
 `README.md` and `docs/` are linted by `markdownlint-cli2`, pinned in
 `package.json` like wrangler. `.markdownlint-cli2.jsonc` caps lines at 88
-columns and exempts tables and fenced code; the CI build job runs it after
-`npm audit`, so a stray long line or a malformed list fails the PR. Run it
-locally after `npm ci`:
+columns and exempts tables and fenced code; a separate CI job runs it, so a
+stray long line or a malformed list fails the PR. Run it locally after
+`npm ci`:
 
 ```bash
 npx --no-install markdownlint-cli2

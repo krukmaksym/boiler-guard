@@ -104,10 +104,27 @@ jobs:
           scripts/retry.sh python -m pip install --group dev
       - name: npm audit
         run: scripts/retry.sh npm audit --audit-level=high
-      - name: Markdown lint
-        run: npx --no-install markdownlint-cli2
       - name: Bundle without deploying
         run: scripts/retry.sh pywrangler deploy --env="" --dry-run --outdir dist
+
+  # Separate from build on purpose: a docs formatting slip shouldn't stop a code
+  # fix from deploying, and the deploy job installs wrangler only (--omit=dev).
+  docs:
+    name: Docs (markdownlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install pinned tools
+        run: scripts/retry.sh npm ci
+      - name: Markdown lint
+        run: npx --no-install markdownlint-cli2
 
   deploy:
     name: Deploy to Cloudflare
@@ -133,9 +150,11 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
+      # --omit=dev: only wrangler's tree, so the docs linter and its packages never
+      # land in the job that receives the Cloudflare token.
       - name: Install pinned tools
         run: |
-          scripts/retry.sh npm ci
+          scripts/retry.sh npm ci --omit=dev
           scripts/retry.sh python -m pip install "pip==${PIP_VERSION}"
           scripts/retry.sh python -m pip install --group dev
       # Code and [vars] only. Worker Secrets stay in Cloudflare and are untouched
