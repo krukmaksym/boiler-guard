@@ -282,8 +282,10 @@ def on_switch_failed(state, desired, resume=False):
 
 
 def on_resumed(state):
-    """The switch-on after the admin's hold succeeded: a later failure is news again."""
+    """The switch-on after the admin's hold succeeded: a later failure is news again,
+    and no off episode is left open (off_since would read as one still being told)."""
     state.pop("switch_failed", None)
+    state.pop("off_since", None)
 
 
 def on_switched(

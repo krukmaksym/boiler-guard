@@ -248,6 +248,14 @@ class ErrorTest(unittest.TestCase):
         self.assertIsNone(notify.on_success(state))
 
 
+class ResumedTest(unittest.TestCase):
+    def test_a_resume_closes_the_off_episode(self):
+        # After the admin's ✅ the boiler is on: no outage is still being told.
+        state = {"switch_failed": "on", "off_since": T0}
+        notify.on_resumed(state)
+        self.assertEqual(state, {})
+
+
 class WebhookSecretTest(unittest.TestCase):
     def test_problem_told_once_until_fixed(self):
         state = {}

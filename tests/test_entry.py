@@ -1,6 +1,7 @@
 """entry.py's state transitions, with the Workers runtime (js, pyodide, workers)
 replaced by small stubs and KV by a dict. Deye and Shelly are faked per test."""
 
+import json
 import sys
 import types
 import unittest
@@ -968,7 +969,9 @@ class PlugStateTest(EntryTestCase):
 
 class UnreadableStoreTest(EntryTestCase):
     """The saved state can't be read (Durable Object down): switching off must still
-    work, since it is always safe; switching on waits for the store and the cooldown."""
+    work, since it is always safe; switching on waits for the store and the cooldown.
+    The first run that reads the store after a failed one asks Shelly whether a
+    switch-off happened that the store couldn't save."""
 
     def setUp(self):
         super().setUp()
@@ -981,66 +984,78 @@ class UnreadableStoreTest(EntryTestCase):
         """A store whose reads raise, like a Durable Object that is down."""
         worker.env.PLUG.object.get_value = mock.AsyncMock(side_effect=RuntimeError("Durable Object down"))
 
-    def at(self, worker, minutes, voltage=230.0):
+    def at(self, worker, minutes, voltage=230.0, relay=None):
         self.now = 1_800_000_000.0 + minutes * 60
-        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(voltage, soc=80.0, load=0.0))
+        worker.deye_reading = mock.AsyncMock(
+            return_value=logic.Reading(voltage, soc=80.0, load=0.0, relay=relay)
+        )
+
+    async def step(self, worker, state, minutes, voltage, down, relay=None):
+        """One cron run at `minutes` with the store down or up, handled as scheduled()
+        does: a failure leaves "error" in the state, a run that succeeds clears it.
+        Returns the messages check() queued (not the error alert); self.failed is the
+        run's exception, if any."""
+        if down:
+            self.unreachable_store(worker)
+        elif "get_value" in vars(worker.env.PLUG.object):
+            del worker.env.PLUG.object.get_value  # the real method answers again
+        self.at(worker, minutes, voltage, relay)
+        outbox = []
+        self.failed = None
+        try:
+            await worker.check(state, outbox, {})
+        except Exception as exc:  # noqa: BLE001 - recorded like scheduled() does
+            self.failed = exc
+            entry.notify.on_error(state, *entry.error_summary(exc), self.now)
+        else:
+            entry.notify.on_success(state)
+        return [m for m in outbox if m]
+
+    async def switched_on_at(self, worker, state, minutes, voltage=230.0, down=()):
+        """Run each minute in `minutes`; the first one after which the plug is on."""
+        for minute in minutes:
+            await self.step(worker, state, minute, voltage, down=minute in down)
+            if self.plug == logic.ON:
+                return minute
+        return None
+
+    # --- switching off while the store is down ------------------------------
 
     async def test_grid_loss_switches_off_without_the_saved_state(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
-        self.unreachable_store(worker)
-        outbox = []
-        with self.assertRaises(logic.ApiError) as raised:
-            await worker.check({}, outbox, {})
-        self.assertIn("switched off", str(raised.exception))
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        told = await self.step(worker, state, 0, 0.0, down=True)
+        self.assertIsInstance(self.failed, RuntimeError)  # the store's own error, one alert signature
         self.assertEqual(self.switched, [logic.OFF])
-        self.assertEqual(worker.env.STATE.data[entry.FORCED_OFF_KEY], "1")  # marker in KV
-        self.assertTrue(entry.MEMO["forced_off"])
-        # The family is told the boiler is off, in the usual grid-loss words.
-        told = [m for m in outbox if m]
         self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in told))
-        detail = entry.error_summary(raised.exception)[1]
-        self.assertIn("switched off as a precaution", entry.notify.error_message(detail))
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)  # nothing could be saved
 
     async def test_the_precautionary_off_is_announced_once_per_outage(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
-        self.unreachable_store(worker)
-        outbox = []
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, outbox, {})
-        self.assertTrue(any("Зникло світло" in m for m in outbox if m))
-        again = []
-        with self.assertRaises(logic.ApiError):  # store still down, plug already off
-            await worker.check({}, again, {})
-        self.assertEqual([m for m in again if m], [])  # no repeat: the marker dedups
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        self.assertTrue(await self.step(worker, state, 0, 0.0, down=True))
+        self.assertEqual(await self.step(worker, state, 1, 0.0, down=True), [])  # plug already off
 
     async def test_relay_break_switches_off_without_the_saved_state(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=230.0)
-        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, relay="Break"))
-        self.unreachable_store(worker)
-        outbox = []
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, outbox, {})
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        told = await self.step(worker, {}, 0, 230.0, down=True, relay="Break")
         self.assertEqual(self.switched, [logic.OFF])
-        self.assertTrue(any("Інвертор відключився" in m for m in outbox if m))
+        self.assertTrue(any("Інвертор відключився" in m for m in told))
 
     async def test_in_range_or_band_never_switches_without_the_saved_state(self):
         for voltage in (230.0, 207.0):  # in range, then the hysteresis band
-            worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=voltage)
-            self.unreachable_store(worker)
+            worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
             worker.shelly = mock.AsyncMock()
-            with self.assertRaises(RuntimeError):  # the original error stands
-                await worker.check({}, [], {})
+            await self.step(worker, {}, 0, voltage, down=True)
+            self.assertIsInstance(self.failed, RuntimeError)  # the original error stands
             worker.shelly.assert_not_awaited()
             self.assertEqual(self.switched, [])
-            self.assertNotIn("forced_off", entry.MEMO)
 
     async def test_a_plug_already_off_is_not_commanded_but_still_raises(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.OFF, voltage=0.0)
-        self.unreachable_store(worker)
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.OFF)
+        await self.step(worker, {}, 0, 0.0, down=True)
+        self.assertIsInstance(self.failed, RuntimeError)
         self.assertEqual(self.switched, [])  # no control call: already off
-        self.assertTrue(entry.MEMO["forced_off"])  # saved "on" still needs reconciling
 
     async def test_the_no_data_fail_safe_switches_off_without_the_saved_state(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
@@ -1048,72 +1063,25 @@ class UnreadableStoreTest(EntryTestCase):
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
         state = {"blind_since": self.now - 3600, "blind_notified": True}  # blind past BLIND_OFF_SECONDS
         outbox = []
-        with self.assertRaises(logic.ApiError) as raised:
+        with self.assertRaises(RuntimeError):  # the store's own error, one alert signature
             await worker.check(state, outbox, {})
-        self.assertIn("switched off", str(raised.exception))
         self.assertEqual(self.switched, [logic.OFF])
-        self.assertIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)
         self.assertTrue(any("бойлер вимкнено про всяк випадок" in m for m in outbox if m))
 
     async def test_shelly_offline_or_failing_is_retried_next_run(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
-        self.unreachable_store(worker)
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
         good = worker.shelly
         worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
+        told = await self.step(worker, state, 0, 0.0, down=True)
         self.assertEqual(self.switched, [])
-        self.assertNotIn("forced_off", entry.MEMO)  # not confirmed off: no marker
+        self.assertTrue(any("не вдалося вимкнути бойлер" in m for m in told))
         worker.shelly = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
+        await self.step(worker, state, 1, 0.0, down=True)
         self.assertEqual(self.switched, [])
         worker.shelly = good
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
+        await self.step(worker, state, 2, 0.0, down=True)
         self.assertEqual(self.switched, [logic.OFF])  # retried and switched off
-        self.assertTrue(entry.MEMO["forced_off"])
-
-    async def test_recovery_saves_the_cooldown_then_switches_on_after_the_wait(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON, entry.FORCED_OFF_KEY: "1"}, plug=logic.OFF)
-        self.at(worker, 0)
-        await worker.check({}, [], {})
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
-        self.assertEqual(self.switched, [])  # no switch-on: the cooldown starts
-        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # marker cleared
-        self.assertNotIn("forced_off", entry.MEMO)
-        for minute in range(1, 10):
-            self.at(worker, minute)
-            await worker.check({}, [], {})
-            self.assertEqual(self.switched, [])  # still waiting
-        self.at(worker, 10)
-        await worker.check({}, [], {})
-        self.assertEqual(self.switched, [logic.ON])
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
-
-    async def test_recovery_with_an_admin_hold_stays_off(self):
-        worker = self.worker(
-            {entry.DESIRED_KEY: logic.ON, entry.MODE_KEY: logic.OFF, entry.FORCED_OFF_KEY: "1"},
-            plug=logic.OFF,
-        )
-        self.at(worker, 0)
-        await worker.check({}, [], {})
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
-        for minute in range(1, 11):
-            self.at(worker, minute)
-            await worker.check({}, [], {})
-            self.assertEqual(self.switched, [])  # the hold wins over the grid returning
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.HELD_ON)
-
-    async def test_a_marker_is_cleared_when_the_saved_state_already_says_off(self):
-        worker = self.worker(
-            {entry.DESIRED_KEY: entry.COOLDOWN_OFF, entry.FORCED_OFF_KEY: "1"}, plug=logic.OFF
-        )
-        self.at(worker, 0)
-        await worker.check({}, [], {})
-        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # no stale marker left
-        self.assertNotIn("forced_off", entry.MEMO)
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
 
     async def test_the_family_is_told_in_the_chat_when_the_store_is_down(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
@@ -1128,30 +1096,218 @@ class UnreadableStoreTest(EntryTestCase):
             return True, {"ok": True, "result": []}
 
         worker.telegram = telegram
-        with self.assertRaises(logic.ApiError):
+        with self.assertRaises(RuntimeError):
             await worker.scheduled(None)
         self.assertEqual(self.switched, [logic.OFF])
         # The clear "boiler switched off" notice reaches the chat, not just the error.
         self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in sent))
+        # ...and the state the next run goes by is saved: the error and the off episode.
+        saved = json.loads(worker.env.STATE.data[entry.NOTIFY_KEY])
+        self.assertIn("error", saved)
+        self.assertIn("off_since", saved)
 
-    async def test_the_marker_survives_in_memory_when_kv_is_down(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+    async def test_one_error_signature_while_the_voltage_flaps(self):
+        worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
+        signatures = set()
+        for minute, voltage in enumerate((204.0, 206.0, 204.0)):
+            await self.step(worker, {}, minute, voltage, down=True)
+            signatures.add(entry.error_summary(self.failed)[0])
+        self.assertEqual(len(signatures), 1)
+
+    async def test_the_fail_safe_keeps_an_outage_already_told(self):
+        worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
+        state = {"off_since": self.now - 7200, "blind_since": self.now - 3600, "blind_notified": True}
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
         self.unreachable_store(worker)
-        kv_put = mock.AsyncMock(side_effect=RuntimeError("KV down"))
-        worker.env.STATE.put = kv_put
-        with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
-        self.assertEqual(self.switched, [logic.OFF])
-        self.assertTrue(entry.MEMO["forced_off"])  # the marker survives in memory
-        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # KV couldn't take it
-        # KV and the store are back: the marker in memory still reconciles
-        kv_put.side_effect = None
-        del worker.env.PLUG.object.get_value  # the real method answers again
-        self.at(worker, 0, voltage=230.0)
-        await worker.check({}, [], {})
+        outbox = []
+        with self.assertRaises(RuntimeError):
+            await worker.check(state, outbox, {})
+        self.assertEqual([m for m in outbox if m], [])
+        self.assertNotIn("blind_off", state)
+
+    # --- the first run that reads the store again ---------------------------
+
+    async def test_recovery_saves_the_cooldown_then_switches_on_after_the_wait(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)
+        told = await self.step(worker, state, 10, 230.0, down=False)
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
-        self.assertNotIn("forced_off", entry.MEMO)
-        self.assertEqual(self.switched, [logic.OFF])  # no switch-on yet: the cooldown starts
+        self.assertTrue(any("Світло повернулося" in m and "Світла не було 10 хв" in m for m in told))
+        self.assertEqual(await self.switched_on_at(worker, state, range(11, 30)), 20)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+
+    async def test_recovery_with_an_admin_hold_stays_off(self):
+        worker = self.worker({entry.DESIRED_KEY: entry.HELD_ON, entry.MODE_KEY: logic.OFF}, plug=logic.OFF)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)
+        self.assertIsNone(await self.switched_on_at(worker, state, range(10, 30)))  # the hold wins
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.HELD_ON)
+
+    async def test_a_plug_switched_off_by_hand_stays_off_after_a_failed_run(self):
+        # Saved "on", plug off, no off episode told: the Shelly app, not the guard.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.OFF)
+        state = {"error": {"sig": "RuntimeError:RuntimeError", "at": self.now}}
+        self.assertEqual(await self.step(worker, state, 0, 230.0, down=False), [])
+        self.assertIsNone(await self.switched_on_at(worker, state, range(1, 20)))
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+
+    async def test_a_plug_switched_on_during_the_outage_keeps_its_saved_on(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)
+        self.plug = logic.ON  # switched on by hand while the store was down
+        self.switched.clear()
+        await self.step(worker, state, 10, 230.0, down=False)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+        self.assertEqual(self.switched, [])
+        await self.step(worker, state, 11, 0.0, down=False)  # a grid loss: the ordinary path
+        self.assertEqual(self.switched, [logic.OFF])
+
+    async def test_shelly_offline_at_recovery_is_checked_again_next_run(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)
+        await self.step(worker, state, 10, 230.0, down=True)  # back, store still down
+        good = worker.shelly
+        worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        await self.step(worker, state, 20, 230.0, down=False)
+        self.assertIsInstance(self.failed, logic.ApiError)
+        self.assertIn("error", state)  # so the next run checks again
+        worker.shelly = good
+        told = await self.step(worker, state, 21, 230.0, down=False)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+        self.assertTrue(any("Світла не було 10 хв" in m for m in told))  # the return seen at m10
+
+    async def test_recovery_on_a_run_without_a_reading(self):
+        # The store is back but Deye isn't: the run succeeds, so "error" would be
+        # cleared; the saved state is fixed before that.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)
+        del worker.env.PLUG.object.get_value  # the store answers again
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
+        self.now += 300
+        await worker.check(state, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+
+    async def test_a_store_that_comes_and_goes_doesnt_repeat_the_notice(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        self.assertEqual(len(await self.step(worker, state, 0, 0.0, down=False)), 1)  # ordinary notice
+        for minute, down in ((1, True), (2, False), (3, True)):
+            self.assertEqual(await self.step(worker, state, minute, 0.0, down), [])
+        told = await self.step(worker, state, 60, 230.0, down=False)
+        self.assertTrue(any("Світла не було 1 год" in m for m in told))
+
+    async def test_a_return_seen_while_the_store_is_down_ends_the_outage(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        for minute in range(0, 60):
+            await self.step(worker, state, minute, 0.0 if minute < 10 else 230.0, down=True)
+        told = await self.step(worker, state, 60, 230.0, down=False)
+        self.assertTrue(any("Світла не було 10 хв" in m for m in told))
+
+    async def test_a_new_outage_while_the_store_is_down_is_told(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=False)  # outage told
+        told = await self.step(worker, state, 30, 230.0, down=False)
+        self.assertTrue(any("Світло повернулося" in m for m in told))
+        told = await self.step(worker, state, 32, 0.0, down=True)
+        self.assertTrue(any("Світло знову зникло" in m for m in told))
+        told = await self.step(worker, state, 35, 230.0, down=False)
+        self.assertTrue(any("Світло повернулося" in m for m in told))
+
+    async def test_a_failed_run_restarts_a_cooldown_already_counting(self):
+        # A dip a failed run saw restarts the wait, even one into the hysteresis band
+        # that switches nothing (unseen_dip).
+        for dip in (0.0, 205.0):
+            entry.MEMO.clear()
+            worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+            state = {}
+            await self.step(worker, state, 0, 0.0, down=False)  # ordinary switch-off
+            on_at = None
+            for minute in range(10, 40):
+                down = minute in (16, 17)
+                await self.step(worker, state, minute, dip if down else 230.0, down=down)
+                if on_at is None and self.plug == logic.ON:
+                    on_at = minute
+            self.assertEqual(on_at, 28, f"dip to {dip} V")  # m18 + the 10-minute wait
+
+    async def test_a_failed_run_in_range_keeps_the_wait(self):
+        # No dip among the failed runs: the wait goes on (their minutes aren't counted).
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=False)  # ordinary switch-off
+        on_at = await self.switched_on_at(worker, state, range(10, 40), down=(16, 17))
+        self.assertEqual(on_at, 22)  # m20 plus the 90 s of the m15-m18 gap not counted (m28 if restarted)
+        self.assertNotIn("unseen_dip", state)
+
+    async def test_a_single_lost_read_is_retried(self):
+        # Production saw "Network connection lost." on one read, the next one fine.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        real, calls = worker.env.PLUG.object.get_value, []
+
+        async def flaky(key):
+            calls.append(key)
+            if len(calls) == 1:
+                raise RuntimeError("Network connection lost.")
+            return await real(key)
+
+        worker.env.PLUG.object.get_value = flaky
+        self.at(worker, 0, 0.0)
+        with mock.patch.object(entry.asyncio, "sleep", mock.AsyncMock()):
+            await worker.check({}, [], {})  # no error
+        self.assertEqual(calls[:2], [entry.DESIRED_KEY, entry.DESIRED_KEY])
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+
+    async def test_a_saved_on_closes_the_off_episode(self):
+        # The admin's ✅ during a wait saves "on" without the notify state: the next run
+        # closes the episode, so a later failed run doesn't take a plug switched off by
+        # hand for its own precautionary off.
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        state = {"off_since": self.now - 600}
+        await self.step(worker, state, 0, 230.0, down=False)
+        self.assertNotIn("off_since", state)
+        self.plug = logic.OFF  # switched off by hand in the Shelly app
+        await self.step(worker, state, 1, 230.0, down=True)
+        await self.step(worker, state, 2, 230.0, down=False)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+        self.assertEqual((self.plug, self.switched), (logic.OFF, []))
+
+    async def test_the_recovered_switch_off_reaches_the_timeline(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        await worker.track(boiler={"state": logic.ON, "certain": True, "wh": 100.0})
+        real_track = worker.env.PLUG.object.track
+        worker.env.PLUG.object.track = mock.AsyncMock(side_effect=RuntimeError("Durable Object down"))
+        state = {}
+        await self.step(worker, state, 0, 0.0, down=True)  # the whole object is down
+        worker.env.PLUG.object.track = real_track
+        await self.step(worker, state, 10, 230.0, down=False)
+        self.assertEqual((await worker.track())["boiler"]["state"], logic.OFF)
+
+    async def test_the_recovery_check_paces_a_second_shelly_call(self):
+        worker = self.worker(
+            {entry.DESIRED_KEY: logic.ON, entry.MODE_KEY: logic.OFF, entry.VERIFY_OFF_KEY: "1"},
+            plug=logic.OFF,
+        )
+        state = {"error": {"sig": "x", "at": self.now}, "off_since": self.now - 600}
+        calls = []
+        shelly = worker.shelly
+
+        async def logged(path, secrets, **params):
+            calls.append(path)
+            return await shelly(path, secrets, **params)
+
+        async def sleep(seconds):
+            calls.append("sleep")
+
+        worker.shelly = logged
+        with mock.patch.object(entry.asyncio, "sleep", sleep):
+            await self.step(worker, state, 0, 230.0, down=False)
+        self.assertEqual(calls, ["/device/status", "sleep", "/device/status"])
 
 
 class MessagesFollowConfigTest(EntryTestCase):
