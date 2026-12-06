@@ -93,10 +93,10 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
   Durable Object can't be read. Switching **on** still waits for the store and the
   cooldown.
 - The first run that reads the store after a failed run asks Shelly: a plug found
-  off while the saved state still says `on`, with an off notice already sent, is
-  saved as the cooldown switch-off, so the boiler returns by the usual path. A
-  plug switched off by hand in the Shelly app stays off. Plug-state reads are
-  retried once, so a single lost read doesn't fail the run.
+  off while the saved state still says `on`, with an off episode already
+  announced, is saved as the cooldown switch-off, so the boiler returns by the
+  usual path. A plug switched off by hand in the Shelly app stays off. Plug-state
+  reads are retried once, so a single lost read doesn't fail the run.
 
 The Deye bearer token is cached in KV and refreshed automatically when it
 expires or is rejected. A KV outage doesn't stop the guard: the token is then
