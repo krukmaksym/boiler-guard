@@ -966,6 +966,155 @@ class PlugStateTest(EntryTestCase):
             await worker.check({}, [], {})
 
 
+class UnreadableStoreTest(EntryTestCase):
+    """The saved state can't be read (Durable Object down): switching off must still
+    work, since it is always safe; switching on waits for the store and the cooldown."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1_800_000_000.0
+        clock = mock.patch.object(entry.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def unreachable_store(self, worker):
+        """A store whose reads raise, like a Durable Object that is down."""
+        worker.env.PLUG.object.get_value = mock.AsyncMock(side_effect=RuntimeError("Durable Object down"))
+
+    def at(self, worker, minutes, voltage=230.0):
+        self.now = 1_800_000_000.0 + minutes * 60
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(voltage, soc=80.0, load=0.0))
+
+    async def test_grid_loss_switches_off_without_the_saved_state(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+        self.unreachable_store(worker)
+        with self.assertRaises(logic.ApiError) as raised:
+            await worker.check({}, [], {})
+        self.assertIn("switched off", str(raised.exception))
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertEqual(worker.env.STATE.data[entry.FORCED_OFF_KEY], "1")  # marker in KV
+        self.assertTrue(entry.MEMO["forced_off"])
+        detail = entry.error_summary(raised.exception)[1]
+        self.assertIn("switched off as a precaution", entry.notify.error_message(detail))
+
+    async def test_relay_break_switches_off_without_the_saved_state(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=230.0)
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, relay="Break"))
+        self.unreachable_store(worker)
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.OFF])
+
+    async def test_in_range_or_band_never_switches_without_the_saved_state(self):
+        for voltage in (230.0, 207.0):  # in range, then the hysteresis band
+            worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=voltage)
+            self.unreachable_store(worker)
+            worker.shelly = mock.AsyncMock()
+            with self.assertRaises(RuntimeError):  # the original error stands
+                await worker.check({}, [], {})
+            worker.shelly.assert_not_awaited()
+            self.assertEqual(self.switched, [])
+            self.assertNotIn("forced_off", entry.MEMO)
+
+    async def test_a_plug_already_off_is_not_commanded_but_still_raises(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.OFF, voltage=0.0)
+        self.unreachable_store(worker)
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [])  # no control call: already off
+        self.assertTrue(entry.MEMO["forced_off"])  # saved "on" still needs reconciling
+
+    async def test_the_no_data_fail_safe_switches_off_without_the_saved_state(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
+        self.unreachable_store(worker)
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
+        state = {"blind_since": self.now - 3600, "blind_notified": True}  # blind past BLIND_OFF_SECONDS
+        with self.assertRaises(logic.ApiError) as raised:
+            await worker.check(state, [], {})
+        self.assertIn("switched off", str(raised.exception))
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)
+
+    async def test_shelly_offline_or_failing_is_retried_next_run(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+        self.unreachable_store(worker)
+        good = worker.shelly
+        worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [])
+        self.assertNotIn("forced_off", entry.MEMO)  # not confirmed off: no marker
+        worker.shelly = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [])
+        worker.shelly = good
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.OFF])  # retried and switched off
+        self.assertTrue(entry.MEMO["forced_off"])
+
+    async def test_recovery_saves_the_cooldown_then_switches_on_after_the_wait(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON, entry.FORCED_OFF_KEY: "1"}, plug=logic.OFF)
+        self.at(worker, 0)
+        await worker.check({}, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+        self.assertEqual(self.switched, [])  # no switch-on: the cooldown starts
+        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # marker cleared
+        self.assertNotIn("forced_off", entry.MEMO)
+        for minute in range(1, 10):
+            self.at(worker, minute)
+            await worker.check({}, [], {})
+            self.assertEqual(self.switched, [])  # still waiting
+        self.at(worker, 10)
+        await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.ON])
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+
+    async def test_recovery_with_an_admin_hold_stays_off(self):
+        worker = self.worker(
+            {entry.DESIRED_KEY: logic.ON, entry.MODE_KEY: logic.OFF, entry.FORCED_OFF_KEY: "1"},
+            plug=logic.OFF,
+        )
+        self.at(worker, 0)
+        await worker.check({}, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+        for minute in range(1, 11):
+            self.at(worker, minute)
+            await worker.check({}, [], {})
+            self.assertEqual(self.switched, [])  # the hold wins over the grid returning
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.HELD_ON)
+
+    async def test_a_marker_is_cleared_when_the_saved_state_already_says_off(self):
+        worker = self.worker(
+            {entry.DESIRED_KEY: entry.COOLDOWN_OFF, entry.FORCED_OFF_KEY: "1"}, plug=logic.OFF
+        )
+        self.at(worker, 0)
+        await worker.check({}, [], {})
+        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # no stale marker left
+        self.assertNotIn("forced_off", entry.MEMO)
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+
+    async def test_the_marker_survives_in_memory_when_kv_is_down(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+        self.unreachable_store(worker)
+        kv_put = mock.AsyncMock(side_effect=RuntimeError("KV down"))
+        worker.env.STATE.put = kv_put
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, [], {})
+        self.assertEqual(self.switched, [logic.OFF])
+        self.assertTrue(entry.MEMO["forced_off"])  # the marker survives in memory
+        self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # KV couldn't take it
+        # KV and the store are back: the marker in memory still reconciles
+        kv_put.side_effect = None
+        del worker.env.PLUG.object.get_value  # the real method answers again
+        self.at(worker, 0, voltage=230.0)
+        await worker.check({}, [], {})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+        self.assertNotIn("forced_off", entry.MEMO)
+        self.assertEqual(self.switched, [logic.OFF])  # no switch-on yet: the cooldown starts
+
+
 class MessagesFollowConfigTest(EntryTestCase):
     """Every number a message names comes from the Worker's variables, read on each
     call, so changing the config changes the next message (no hard-coded values)."""

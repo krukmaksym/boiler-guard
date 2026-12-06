@@ -71,6 +71,11 @@ MODE_KEY = "state:mode"  # "off" while the admin holds the boiler off; absent = 
 # is undone). Outside this window the cron never touches Shelly unless grid changes.
 VERIFY_OFF_KEY = "state:verify_off"
 VERIFY_OFF_SECONDS = 180
+# Set when the boiler was switched off while the saved state was unreadable (the
+# Durable Object was down), so the next run that can read the store reconciles a saved
+# "on" with the plug that is now off. Lives in KV and MEMO, not the Durable Object,
+# since the whole point is that the object can't be reached. Best effort, like MEMO.
+FORCED_OFF_KEY = "state:forced_off"
 NOTIFY_KEY = "state:notify"
 OFFSET_KEY = "telegram:offset"
 LAST_UPDATE_KEY = "telegram:last_update"  # webhook: highest update_id handled (replay guard)
@@ -408,6 +413,36 @@ class Default(WorkerEntrypoint):
     async def kv_get(self, key):
         value = await self.env.STATE.get(key)
         return value if isinstance(value, str) and value else None
+
+    async def mark_forced_off(self):
+        """Remember a precautionary switch-off in KV and this isolate's memory (like the
+        Deye token), both best effort: losing both only keeps the boiler off until the
+        next grid change, which is the safe direction."""
+        MEMO["forced_off"] = True
+        try:
+            await self.kv_put(FORCED_OFF_KEY, "1")
+        except Exception as exc:
+            log(f"forced-off marker not saved to KV: {type(exc).__name__}")
+
+    async def forced_off_pending(self):
+        """True when a precautionary switch-off is waiting to be reconciled. Memory
+        first (it survives a KV outage); a KV read failure answers False, and a marker
+        in memory still serves this isolate."""
+        if MEMO.get("forced_off"):
+            return True
+        try:
+            return bool(await self.kv_get(FORCED_OFF_KEY))
+        except Exception as exc:
+            log(f"forced-off marker unreadable in KV: {type(exc).__name__}")
+            return False
+
+    async def clear_forced_off(self):
+        """Drop the marker once reconciled (or once the saved state already says off)."""
+        MEMO.pop("forced_off", None)
+        try:
+            await self.env.STATE.delete(FORCED_OFF_KEY)
+        except Exception as exc:
+            log(f"forced-off marker not cleared in KV: {type(exc).__name__}")
 
     # --- plug state (Durable Object) -------------------------------------
 
@@ -752,6 +787,40 @@ class Default(WorkerEntrypoint):
         if status != 200 or not isinstance(data, dict) or not data.get("isok"):
             raise logic.ApiError(f"Shelly {path} failed (HTTP {status})")
         return data
+
+    async def ensure_plug_off(self, secrets, channel, run):
+        """Poll Shelly and switch the plug off if it is on: (actual, plug_data), where
+        actual is the plug's state before any switch (None when offline/unknown) and
+        plug_data the status read. Sets run["plug"] so a status reply this run waits
+        before calling Shelly again. Switching off needs no saved state: it is always
+        safe. A Shelly failure raises; the caller logs it and retries next run."""
+        run["plug"] = None  # marks Shelly as called, even if this call fails
+        plug_data = await self.shelly("/device/status", secrets)
+        actual = logic.plug_state(plug_data, channel)
+        run["plug"] = actual
+        if actual == logic.ON:
+            await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
+            await self.shelly("/device/relay/control", secrets, channel=channel, turn=logic.OFF)
+            run["plug"] = logic.OFF
+        return actual, plug_data
+
+    async def precautionary_off(self, secrets, channel, run):
+        """Switch the boiler off while the saved state is unreadable, then mark it so the
+        next run that can read the store reconciles (see check). Off is always safe, so
+        this never waits for the store. A Shelly failure is only logged and retried next
+        run: the error alert already asks the family to check the boiler. The marker is
+        set only once the plug is confirmed off, so a failed switch can't leave the guard
+        believing the boiler is off while it is still on."""
+        try:
+            actual, plug_data = await self.ensure_plug_off(secrets, channel, run)
+        except Exception as exc:
+            log(f"precautionary off failed: {type(exc).__name__}; will retry next run")
+            return
+        if actual is None:
+            log("precautionary off: Shelly plug offline/unknown; will retry next run")
+            return
+        await self.track_boiler(logic.OFF, plug_data, channel, switched=actual == logic.ON)
+        await self.mark_forced_off()
 
     # --- notifications ------------------------------------------------------
 
@@ -1196,13 +1265,8 @@ class Default(WorkerEntrypoint):
         if not (verifying or prod_race):
             return
         try:
-            run["plug"] = None  # marks Shelly as called, even if this call fails
-            actual = logic.plug_state(await self.shelly("/device/status", secrets), channel)
-            run["plug"] = actual
+            actual, _ = await self.ensure_plug_off(secrets, channel, run)
             if actual == logic.ON:
-                await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
-                await self.shelly("/device/relay/control", secrets, channel=channel, turn=logic.OFF)
-                run["plug"] = logic.OFF
                 log("re-applied the admin's manual off: the plug was on while held off")
                 await self.track(boiler={"state": logic.OFF, "certain": True})
             if prod_race and actual is not None:
@@ -1253,7 +1317,32 @@ class Default(WorkerEntrypoint):
             battery={"state": logic.battery_direction(reading.soc, reading.battery), "exact": not after_gap},
         )
 
-        saved, previous = await self.saved_desired()
+        try:
+            saved, previous = await self.saved_desired()
+        except Exception as exc:
+            # Switching off must never depend on the saved state: it is always safe.
+            # With no previous state, desired_state says OFF only for a clear off
+            # reading (below OFF_VOLTAGE, above HIGH_OFF_VOLTAGE, or relay Break). In
+            # range or in the hysteresis band, re-raise: switching on needs the store
+            # and the cooldown, so it waits for the object to answer.
+            desired = logic.desired_state(voltage, None, **thresholds, disconnected=disconnected)
+            if desired != logic.OFF:
+                raise
+            log(f"plug state unreadable ({type(exc).__name__}); switching the boiler off as a precaution")
+            run["desired"] = desired
+            await self.precautionary_off(secrets, channel, run)
+            raise logic.ApiError("plug state unreadable; boiler switched off as a precaution") from exc
+        if await self.forced_off_pending():
+            # The store is back after a precautionary switch-off. A saved "on" would
+            # KEEP the plug off until the next grid change, so save the cooldown
+            # switch-off instead: the boiler returns by the usual path (a reading in
+            # range, then VOLTAGE_COOLDOWN_SECONDS). An admin hold survives, since it
+            # lives in MODE_KEY and plan() re-applies it as HELD_ON.
+            if saved in (logic.ON, HELD_ON):
+                await self.state_put(DESIRED_KEY, COOLDOWN_OFF)
+                await self.clear_on_pending()
+                saved, previous = COOLDOWN_OFF, logic.OFF
+            await self.clear_forced_off()
         desired = logic.desired_state(voltage, previous, **thresholds, disconnected=disconnected)
         run["desired"] = desired
         # The hold only matters when a switch-on is in question; an ordinary run skips the read.
@@ -1455,20 +1544,22 @@ class Default(WorkerEntrypoint):
         was called (so the caller makes no second call this run). A Shelly failure is
         only logged and retried next run: the blind alert already asked the family to
         switch the boiler off by hand."""
-        if (await self.saved_desired())[0] != logic.ON:
+        try:
+            saved = (await self.saved_desired())[0]
+        except Exception as exc:
+            # The store is unreadable: the boiler might be on, and switching off is
+            # always safe. The state_put/clear_on_pending below would fail too, so the
+            # forced-off marker reconciles the saved state when the store is back.
+            log(f"fail-safe off: plug state unreadable ({type(exc).__name__})")
+            await self.precautionary_off(secrets, channel, run)
+            raise logic.ApiError("plug state unreadable; boiler switched off as a precaution") from exc
+        if saved != logic.ON:
             return False
         try:
-            run["plug"] = None  # marks Shelly as called, even if this call fails
-            plug_data = await self.shelly("/device/status", secrets)
-            actual = logic.plug_state(plug_data, channel)
-            run["plug"] = actual
+            actual, plug_data = await self.ensure_plug_off(secrets, channel, run)
             if actual is None:
                 log("fail-safe off: Shelly plug offline/unknown; will retry next run")
                 return True
-            if actual == logic.ON:
-                await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
-                await self.shelly("/device/relay/control", secrets, channel=channel, turn=logic.OFF)
-                run["plug"] = logic.OFF
         except Exception as exc:
             log(f"fail-safe off failed: {type(exc).__name__}; will retry next run")
             return True

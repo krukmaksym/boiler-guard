@@ -88,6 +88,10 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
   the boiler off, it stays off. Then save the new desired state in the
   `PlugState` Durable Object (see [Security](#security)).
 - If Shelly is offline, nothing is saved, so the next run retries.
+- Switching **off** never depends on the saved state: it is always safe, so a grid
+  loss or the no-data fail-safe switches the boiler off even when the `PlugState`
+  Durable Object can't be read. Switching **on** still waits for the store and the
+  cooldown.
 
 The Deye bearer token is cached in KV and refreshed automatically when it
 expires or is rejected. A KV outage doesn't stop the guard: the token is then
@@ -321,7 +325,7 @@ Actions are pinned to commit SHAs; Dependabot proposes updates as PRs.
 | Shelly Cloud | The plug can't be read or switched. Nothing is saved, so the next run retries, and a Telegram alert says so. |
 | Telegram | The plug logic is unaffected. Messages are queued (up to 20, for a day) and sent when Telegram is back. |
 | KV (`STATE`) | The Deye token is kept in memory, and notification state is neither read nor overwritten. Boiler control continues. |
-| The Durable Object | Every run that could switch the plug reads the saved state before it touches Shelly, so while the object is down no run reaches the plug: the error alert fires (once, then at most hourly) and the boiler keeps its last state. A grid loss in that time doesn't switch it off. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
+| The Durable Object | Switching off never needs the saved state, so a grid loss or the no-data fail-safe still switches the boiler off while the object is down; the error alert fires (once, then at most hourly). Switching back on waits until the store answers, then for the cooldown. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
 | The cron itself | Nothing runs: no poll, no switch, no alert. Cloudflare can alert on a run that fails, never on one that didn't happen, so the plug keeps its last state until the cron returns and nothing reports the gap. |
 
 ### Telegram notifications (optional)
