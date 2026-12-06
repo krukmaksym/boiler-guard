@@ -8,6 +8,108 @@ It runs on a one-minute cron trigger and uses only the Python standard library p
 Cloudflare's Workers SDK. Its only HTTP endpoint is the optional Telegram webhook;
 without it every request gets a 404.
 
+## Diagrams
+
+### Components
+
+```mermaid
+flowchart LR
+    cron([Cron trigger, every minute]) --> scheduled
+    tgpush([Telegram webhook POST]) --> fetch
+
+    subgraph worker["Cloudflare Worker"]
+        subgraph entry["entry.py: Default"]
+            scheduled["scheduled()"]
+            fetch["fetch()"]
+        end
+        logic["logic.py<br/>parse readings, hysteresis,<br/>plan, cooldown"]
+        notify["notify.py<br/>alert texts, dedup"]
+        bot["bot.py<br/>/status, /boiler, /help"]
+        webhook["webhook.py<br/>request checks"]
+        DO[("PlugState Durable Object<br/>desired state, admin hold,<br/>cooldown wait")]
+        KV[("STATE KV<br/>Deye token, alert state,<br/>Telegram offset")]
+    end
+
+    scheduled --> logic
+    scheduled --> notify
+    scheduled --> bot
+    fetch --> webhook
+    fetch --> bot
+    bot --> logic
+    notify --> logic
+    entry <--> DO
+    entry <--> KV
+
+    entry -->|grid voltage, relay, battery| Deye[("Deye Cloud")]
+    entry -->|status, relay control| Shelly[("Shelly Cloud")]
+    entry -->|alerts, replies, getUpdates| Telegram[("Telegram Bot API")]
+```
+
+### One cron run
+
+```mermaid
+flowchart TD
+    start([Cron run]) --> expired{EXPIRES_AT passed?}
+    expired -->|yes| idle([Do nothing])
+    expired -->|no| read[Read Deye: grid voltage, relay, upload time]
+    read --> fresh{Fresh, trusted reading?}
+
+    fresh -->|no| blind{"No data for BLIND_OFF_SECONDS?"}
+    blind -->|yes| failsafe[Fail-safe: switch plug off]
+    blind -->|no| leave[Leave plug as is]
+
+    fresh -->|yes| desired["desired_state(): hysteresis + grid relay"]
+    desired --> plan["plan(saved state, desired, admin hold, cooldown)"]
+    plan -->|WAIT| wait[Count cooldown; tell family grid is back]
+    plan -->|KEEP| keep[No change]
+    plan -->|APPLY| status[Shelly /device/status]
+
+    status --> online{Plug online?}
+    online -->|no| retry[Alert; save nothing, retry next run]
+    online -->|yes| differs{Real state differs from target?}
+    differs -->|yes| control[Shelly /device/relay/control]
+    differs -->|no| save
+    control --> save[Save desired state in PlugState]
+    save --> alert[Queue grid alert]
+
+    leave --> hold["Within 3 min of admin's off: make sure plug is off"]
+    wait --> hold
+    keep --> hold
+
+    failsafe --> send
+    hold --> send
+    retry --> send
+    alert --> send[Send queued Telegram alerts]
+    send --> mode{Webhook mode?}
+    mode -->|no| poll[getUpdates; answer commands and buttons]
+    mode -->|yes| check[Hourly getWebhookInfo check]
+```
+
+### Saved plug state
+
+```mermaid
+stateDiagram-v2
+    state "on" as ON
+    state "off:cooldown" as OFF
+    state "on:held" as HELD
+
+    [*] --> ON: first run after deploy, voltage in range
+    [*] --> OFF: first run after deploy, voltage out of range
+    ON --> OFF: grid lost, voltage out of range or no data too long → switch off
+    OFF --> OFF: grid back, waiting VOLTAGE_COOLDOWN_SECONDS (any dip restarts the wait)
+    OFF --> ON: wait over → switch on (admin ✅ skips the wait)
+    OFF --> HELD: wait over, but admin holds boiler off
+    ON --> HELD: admin ⛔
+    HELD --> ON: admin ends hold (the wait is already over)
+    HELD --> OFF: grid lost or voltage out of range
+
+    note right of OFF
+        Boiler is off. Grid coming back never
+        switches it on directly: the voltage must
+        stay in range for the whole wait first.
+    end note
+```
+
 ## How it works
 
 Every minute:
