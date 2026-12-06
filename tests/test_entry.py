@@ -1277,6 +1277,25 @@ class UnreadableStoreTest(EntryTestCase):
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
         self.assertEqual((self.plug, self.switched), (logic.OFF, []))
 
+    async def test_an_admin_on_closes_the_off_episode_before_the_store_can_fail(self):
+        # The race the cron-side pop can't cover: ✅ saves "on", then the store fails
+        # before any successful run clears off_since. The press itself must close the
+        # episode, so a hand switch-off during the outage isn't taken for a precautionary
+        # one and switched back on.
+        worker = self.worker({entry.DESIRED_KEY: entry.COOLDOWN_OFF}, plug=logic.OFF)
+        worker.env.STATE.data[entry.NOTIFY_KEY] = json.dumps({"off_since": self.now - 600})
+        await worker.apply_control(logic.ON, {"voltage": 230.0, "desired": logic.ON})
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+        self.assertEqual(self.plug, logic.ON)
+        self.assertNotIn("off_since", json.loads(worker.env.STATE.data[entry.NOTIFY_KEY]))
+        self.switched.clear()
+        state = json.loads(worker.env.STATE.data[entry.NOTIFY_KEY])  # as scheduled() loads it
+        await self.step(worker, state, 1, 230.0, down=True)  # store fails right after the press
+        self.plug = logic.OFF  # switched off by hand during the outage
+        await self.step(worker, state, 2, 230.0, down=False)  # store back
+        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)
+        self.assertEqual((self.plug, self.switched), (logic.OFF, []))  # left off, not switched on
+
     async def test_the_recovered_switch_off_reaches_the_timeline(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         await worker.track(boiler={"state": logic.ON, "certain": True, "wh": 100.0})

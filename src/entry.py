@@ -820,6 +820,30 @@ class Default(WorkerEntrypoint):
             state = {}
         return state if isinstance(state, dict) else {}
 
+    async def close_off_episode(self):
+        """The admin switched the boiler on: drop off_since from the notify state so a
+        later run that fails can't read a stale off episode as a precautionary switch-off
+        (recover_after_error). The cron also drops it on the next successful run that reads
+        saved "on"; this closes it at once, so a store outage right after the press can't
+        leave it open. Best effort, and only when the state can be read, so it never writes
+        over an unread one (see flush); every other key is kept as it was."""
+        try:
+            raw = await self.kv_get(NOTIFY_KEY)
+        except Exception as exc:
+            log(f"off episode not closed, notify state unreadable: {type(exc).__name__}")
+            return
+        try:
+            state = json.loads(raw or "{}")
+        except ValueError:
+            return
+        if not isinstance(state, dict) or "off_since" not in state:
+            return
+        state.pop("off_since", None)
+        try:
+            await self.kv_put(NOTIFY_KEY, json.dumps(state, sort_keys=True))
+        except Exception as exc:
+            log(f"off episode not closed in KV: {type(exc).__name__}")
+
     async def flush(self, state, before, messages):
         """Send what earlier runs couldn't deliver, then this run's messages, in order.
         From the first failed send on, everything is kept in the state (notify.keep_unsent)
@@ -1155,6 +1179,7 @@ class Default(WorkerEntrypoint):
                     # The admin switched on during the voltage cooldown: that ends it.
                     await self.state_put(DESIRED_KEY, logic.ON)
                     await self.clear_on_pending()
+                    await self.close_off_episode()
         except logic.ApiError:
             return bot.STATE_FAILED_MESSAGE
         off_grid = logic.relay_open(run.get("relay")) is True
