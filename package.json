@@ -1,7 +1,7 @@
 {
   "name": "boiler-guard",
   "private": true,
-  "description": "Pins wrangler so npx/pywrangler never fetch an unreviewed version. ws is overridden past GHSA-37g9-w4hg-h9qr until wrangler's miniflare picks up a fixed version; undici needs no override since wrangler 4.168.0 pins 7.30.2, past GHSA-4qv8-2p9j-2685 / GHSA-f72v-6w45-q472 / GHSA-xjj6-f33q-929c.",
+  "description": "Pins both devDependencies to exact versions so npx --no-install only ever runs reviewed code: wrangler (deploy scripts, see scripts/check-wrangler.sh) and markdownlint-cli2 (docs lint, config in .markdownlint-cli2.jsonc, run by the CI 'Markdown lint' step). ws is overridden past GHSA-37g9-w4hg-h9qr until wrangler's miniflare picks up a fixed version; undici needs no override since wrangler 4.168.0 pins 7.30.2, past GHSA-4qv8-2p9j-2685 / GHSA-f72v-6w45-q472 / GHSA-xjj6-f33q-929c.",
   "devDependencies": {
     "markdownlint-cli2": "0.24.2",
     "wrangler": "4.168.0"

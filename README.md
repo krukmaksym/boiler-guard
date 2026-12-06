@@ -221,12 +221,14 @@ python3 -I scripts/deye_keys.py .prod.vars relay   # filter is optional
 - Secrets are never logged. `.prod.vars`, `.test.vars`, `.dev.vars` and
   `.wrangler/` are git-ignored, and a pre-commit hook refuses commits
   containing secret files or real secret values.
-- wrangler is pinned in `package-lock.json` and installed only by `npm ci`;
-  scripts call it with `npx --no-install`. `pywrangler` calls
-  `npx --yes wrangler`, which would download the latest wrangler if none is
-  installed, so `scripts/deploy.sh` and `scripts/test-env.sh` refuse to run
-  until `npm ci` has installed the pinned one (`scripts/check-wrangler.sh`).
-  Run `npm ci` before any `pywrangler` command.
+- Dev dependencies are pinned to exact versions in `package.json` and
+  `package-lock.json` and installed only by `npm ci`; scripts and CI call them
+  with `npx --no-install`, so no unreviewed version is ever fetched. wrangler
+  is the one that matters most: `pywrangler` calls `npx --yes wrangler`, which
+  would download the latest wrangler if none is installed, so
+  `scripts/deploy.sh` and `scripts/test-env.sh` refuse to run until `npm ci`
+  has installed the pinned one (`scripts/check-wrangler.sh`). Run `npm ci`
+  before any `pywrangler` command.
 
 ## Setup and deploy
 
@@ -416,6 +418,18 @@ curl "http://localhost:8790/set?v=230"   # grid back, then trigger a cron run
 
 ```bash
 python3 -m unittest discover -s tests -v
+```
+
+### Markdown docs
+
+`README.md` and `docs/` are linted by `markdownlint-cli2`, pinned in
+`package.json` like wrangler. `.markdownlint-cli2.jsonc` caps lines at 88
+columns and exempts tables and fenced code; the CI build job runs it after
+`npm audit`, so a stray long line or a malformed list fails the PR. Run it
+locally after `npm ci`:
+
+```bash
+npx --no-install markdownlint-cli2
 ```
 
 ## Limitations
