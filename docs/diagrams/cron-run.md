@@ -57,4 +57,6 @@ Shelly is asked about a previous failure only when the saved state still says
 `on` while an off episode was announced. A plug switched off by hand announces
 nothing, so it stays off. The recovery check also restarts a cooldown that a
 failed run saw dip, and a store that is down only on some runs is handled the
-same way each time it answers.
+same way each time it answers. It runs on the no-data path too, so a switch-off
+a failed run couldn't save is fixed as soon as the store answers, even while
+Deye has no fresh reading.
