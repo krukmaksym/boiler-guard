@@ -810,17 +810,19 @@ class Default(WorkerEntrypoint):
         this never waits for the store. A Shelly failure is only logged and retried next
         run: the error alert already asks the family to check the boiler. The marker is
         set only once the plug is confirmed off, so a failed switch can't leave the guard
-        believing the boiler is off while it is still on."""
+        believing the boiler is off while it is still on. Returns the plug's state before
+        the switch (ON/OFF), or None when it couldn't be confirmed off."""
         try:
             actual, plug_data = await self.ensure_plug_off(secrets, channel, run)
         except Exception as exc:
             log(f"precautionary off failed: {type(exc).__name__}; will retry next run")
-            return
+            return None
         if actual is None:
             log("precautionary off: Shelly plug offline/unknown; will retry next run")
-            return
+            return None
         await self.track_boiler(logic.OFF, plug_data, channel, switched=actual == logic.ON)
         await self.mark_forced_off()
+        return actual
 
     # --- notifications ------------------------------------------------------
 
@@ -1330,7 +1332,24 @@ class Default(WorkerEntrypoint):
                 raise
             log(f"plug state unreadable ({type(exc).__name__}); switching the boiler off as a precaution")
             run["desired"] = desired
-            await self.precautionary_off(secrets, channel, run)
+            marked = await self.forced_off_pending()
+            actual = await self.precautionary_off(secrets, channel, run)
+            if actual is not None and not marked:
+                # Tell the family the boiler is off, in the same words as an ordinary
+                # switch-off (once per outage: the marker dedups). previous=ON: the
+                # boiler may have been on; "already off" wording covers the rest.
+                outbox.append(
+                    self.switch_alert(
+                        state,
+                        logic.ON,
+                        logic.OFF,
+                        voltage,
+                        thresholds,
+                        cooldown,
+                        actual == logic.ON,
+                        disconnected=relay_state,
+                    )
+                )
             raise logic.ApiError("plug state unreadable; boiler switched off as a precaution") from exc
         if await self.forced_off_pending():
             # The store is back after a precautionary switch-off. A saved "on" would
@@ -1551,7 +1570,12 @@ class Default(WorkerEntrypoint):
             # always safe. The state_put/clear_on_pending below would fail too, so the
             # forced-off marker reconciles the saved state when the store is back.
             log(f"fail-safe off: plug state unreadable ({type(exc).__name__})")
-            await self.precautionary_off(secrets, channel, run)
+            marked = await self.forced_off_pending()
+            actual = await self.precautionary_off(secrets, channel, run)
+            if actual is not None and not marked:
+                # The usual fail-safe notice, once per outage (the marker dedups).
+                minutes = round(self.cooldown_seconds() / 60)
+                outbox.append(notify.on_blind_off(state, time.time(), blind_for, actual == logic.ON, minutes))
             raise logic.ApiError("plug state unreadable; boiler switched off as a precaution") from exc
         if saved != logic.ON:
             return False

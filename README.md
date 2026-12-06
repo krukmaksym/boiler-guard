@@ -325,7 +325,7 @@ Actions are pinned to commit SHAs; Dependabot proposes updates as PRs.
 | Shelly Cloud | The plug can't be read or switched. Nothing is saved, so the next run retries, and a Telegram alert says so. |
 | Telegram | The plug logic is unaffected. Messages are queued (up to 20, for a day) and sent when Telegram is back. |
 | KV (`STATE`) | The Deye token is kept in memory, and notification state is neither read nor overwritten. Boiler control continues. |
-| The Durable Object | Switching off never needs the saved state, so a grid loss or the no-data fail-safe still switches the boiler off while the object is down; the error alert fires (once, then at most hourly). Switching back on waits until the store answers, then for the cooldown. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
+| The Durable Object | Switching off never needs the saved state, so a grid loss or the no-data fail-safe still switches the boiler off while the object is down, with the usual switch-off notice to the chat (once per outage) plus the error alert (hourly). Switching back on waits until the store answers, then for the cooldown. Writes are read back, so a lost cooldown or admin hold can't pass silently. |
 | The cron itself | Nothing runs: no poll, no switch, no alert. Cloudflare can alert on a run that fails, never on one that didn't happen, so the plug keeps its last state until the cron returns and nothing reports the gap. |
 
 ### Telegram notifications (optional)

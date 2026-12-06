@@ -988,22 +988,40 @@ class UnreadableStoreTest(EntryTestCase):
     async def test_grid_loss_switches_off_without_the_saved_state(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
         self.unreachable_store(worker)
+        outbox = []
         with self.assertRaises(logic.ApiError) as raised:
-            await worker.check({}, [], {})
+            await worker.check({}, outbox, {})
         self.assertIn("switched off", str(raised.exception))
         self.assertEqual(self.switched, [logic.OFF])
         self.assertEqual(worker.env.STATE.data[entry.FORCED_OFF_KEY], "1")  # marker in KV
         self.assertTrue(entry.MEMO["forced_off"])
+        # The family is told the boiler is off, in the usual grid-loss words.
+        told = [m for m in outbox if m]
+        self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in told))
         detail = entry.error_summary(raised.exception)[1]
         self.assertIn("switched off as a precaution", entry.notify.error_message(detail))
+
+    async def test_the_precautionary_off_is_announced_once_per_outage(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+        self.unreachable_store(worker)
+        outbox = []
+        with self.assertRaises(logic.ApiError):
+            await worker.check({}, outbox, {})
+        self.assertTrue(any("Зникло світло" in m for m in outbox if m))
+        again = []
+        with self.assertRaises(logic.ApiError):  # store still down, plug already off
+            await worker.check({}, again, {})
+        self.assertEqual([m for m in again if m], [])  # no repeat: the marker dedups
 
     async def test_relay_break_switches_off_without_the_saved_state(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=230.0)
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(230.0, relay="Break"))
         self.unreachable_store(worker)
+        outbox = []
         with self.assertRaises(logic.ApiError):
-            await worker.check({}, [], {})
+            await worker.check({}, outbox, {})
         self.assertEqual(self.switched, [logic.OFF])
+        self.assertTrue(any("Інвертор відключився" in m for m in outbox if m))
 
     async def test_in_range_or_band_never_switches_without_the_saved_state(self):
         for voltage in (230.0, 207.0):  # in range, then the hysteresis band
@@ -1029,11 +1047,13 @@ class UnreadableStoreTest(EntryTestCase):
         self.unreachable_store(worker)
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("stale", "no upload")))
         state = {"blind_since": self.now - 3600, "blind_notified": True}  # blind past BLIND_OFF_SECONDS
+        outbox = []
         with self.assertRaises(logic.ApiError) as raised:
-            await worker.check(state, [], {})
+            await worker.check(state, outbox, {})
         self.assertIn("switched off", str(raised.exception))
         self.assertEqual(self.switched, [logic.OFF])
         self.assertIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)
+        self.assertTrue(any("бойлер вимкнено про всяк випадок" in m for m in outbox if m))
 
     async def test_shelly_offline_or_failing_is_retried_next_run(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
@@ -1094,6 +1114,25 @@ class UnreadableStoreTest(EntryTestCase):
         self.assertNotIn(entry.FORCED_OFF_KEY, worker.env.STATE.data)  # no stale marker left
         self.assertNotIn("forced_off", entry.MEMO)
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
+
+    async def test_the_family_is_told_in_the_chat_when_the_store_is_down(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
+        self.unreachable_store(worker)
+        worker.env.TELEGRAM_BOT_TOKEN = "123456789:" + "A" * 35
+        worker.env.TELEGRAM_CHAT_ID = "-100"
+        sent = []
+
+        async def telegram(method, payload):
+            if method == "sendMessage":
+                sent.append(payload["text"])
+            return True, {"ok": True, "result": []}
+
+        worker.telegram = telegram
+        with self.assertRaises(logic.ApiError):
+            await worker.scheduled(None)
+        self.assertEqual(self.switched, [logic.OFF])
+        # The clear "boiler switched off" notice reaches the chat, not just the error.
+        self.assertTrue(any("Зникло світло" in m and "Бойлер вимкнено" in m for m in sent))
 
     async def test_the_marker_survives_in_memory_when_kv_is_down(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
