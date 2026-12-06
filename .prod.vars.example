@@ -16,6 +16,8 @@ INVERTER_SN = "<inverter-serial>"
 # Optional: Telegram user IDs allowed to use the /boiler buttons (comma-separated).
 # Send /boiler in the chat: the bot replies with your ID.
 # TELEGRAM_ADMIN_IDS = "<your-telegram-user-id>"
+# Optional: switches the bot to webhook mode (32+ characters, see docs/telegram.md).
+# TELEGRAM_WEBHOOK_SECRET = "<random-secret>"
 
 # Shelly Cloud (Settings -> Authorization cloud key)
 SHELLY_HOST = "shelly-<n>-<region>.shelly.cloud"
