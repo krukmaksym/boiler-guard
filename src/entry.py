@@ -151,6 +151,7 @@ READ_BACK_KEYS = frozenset({DESIRED_KEY, MODE_KEY})
 # For /status durations: since when the grid, the battery and the boiler have been in
 # their current state (logic.track). Display only, so it's not mirrored to KV.
 TIMELINE_KEY = "state:timeline"
+TRACK_EXACT_GAP_SECONDS = 600  # a change seen after a longer gap in Deye data has no duration
 BOILER_WATTS = "1800"  # heating power at 230 V (rated), when Shelly isn't reporting it right now
 BATTERY_EMPTY_PERCENT = "10"  # the inverter's "Shutdown" charge, when BATTERY_EMPTY_PERCENT is unset
 
@@ -1360,8 +1361,9 @@ class Default(WorkerEntrypoint):
         voltage, relay, problem = reading.voltage, reading.relay, reading.problem
         relay_state = logic.relay_open(relay)  # True: off grid, False: on grid, None: unknown
         disconnected = relay_state is True
-        after_gap = "blind_since" in state  # the previous run(s) had no trustworthy reading
         now = time.time()
+        # The previous run(s) had no trustworthy reading for this long (0: none missed).
+        gap = now - state["blind_since"] if "blind_since" in state else 0.0
         reason = problem and problem[0]
         # Logged with every trusted reading: the record MAX_DATA_AGE_SECONDS is set from.
         age_text = f", data {reading.data_age:.0f}s old" if reading.data_age is not None else ""
@@ -1401,12 +1403,14 @@ class Default(WorkerEntrypoint):
             # unchanged and nothing is written.
             state["unseen_dip"] = True
         # A change first seen after a gap in Deye's data may have happened any time
-        # during the gap, so it gets no exact start (and so no duration).
+        # during the gap: after a long one it gets no exact start (and so no duration).
+        # A short one (a limit pause, a late upload) only makes it a few minutes late.
+        exact = gap <= TRACK_EXACT_GAP_SECONDS
         await self.track(
-            grid={"state": logic.grid_presence(voltage), "exact": not after_gap},
+            grid={"state": logic.grid_presence(voltage), "exact": exact},
             battery={
                 "state": logic.battery_direction(reading.soc, reading.battery),
-                "exact": not after_gap,
+                "exact": exact,
                 "pause": logic.BATTERY_PAUSE_SECONDS,
             },
         )
