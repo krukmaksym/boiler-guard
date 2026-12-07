@@ -777,23 +777,43 @@ def grid_presence(voltage):
     return "absent" if condition == "lost" else "present"
 
 
+BATTERY_PAUSE_SECONDS = 600  # idle/full for longer than this ends a charging or discharging stretch
+
+
 def track(timeline, updates, now):
-    """Apply observations to a timeline {name: {"state", "since", "exact", "wh"}} in
-    place; True when anything changed. updates: {name: {"state", "exact", "certain",
-    "wh"}}. A state seen for the first time gets exact False (it began at some unknown
-    time before) unless "certain" (the bot itself just switched it); a change from a
-    known state is exact when the caller says so (the cron sees grid and battery
+    """Apply observations to a timeline {name: {"state", "since", "exact", "wh", "paused"}}
+    in place; True when anything changed. updates: {name: {"state", "exact", "certain",
+    "wh", "pause"}}. A state seen for the first time gets exact False (it began at some
+    unknown time before) unless "certain" (the bot itself just switched it); a change from
+    a known state is exact when the caller says so (the cron sees grid and battery
     changes within a minute; a boiler switched by hand is only noticed later). "wh":
-    the plug's energy counter when the boiler was seen switching on."""
+    the plug's energy counter when the boiler was seen switching on.
+
+    A None state is skipped, unless "pause" (seconds) is given: then it notes when the
+    state was last lost ("paused"), and the same state seen again after more than
+    "pause" seconds starts afresh. Without this a battery that went full or idle kept
+    its old "discharging" start: the next outage showed it discharging for 10 hours."""
     changed = False
     for name, update in updates.items():
         state = update.get("state")
-        if state is None:
-            continue
         stored = timeline.get(name)
-        if isinstance(stored, dict) and stored.get("state") == state:
+        stored = stored if isinstance(stored, dict) else None
+        pause = update.get("pause")
+        if state is None:
+            if pause is not None and stored is not None and stored.get("state") is not None:
+                if "paused" not in stored:
+                    stored["paused"] = now
+                    changed = True
             continue
-        known = isinstance(stored, dict) and stored.get("state") is not None
+        if stored is not None and stored.get("state") == state:
+            paused = stored.get("paused")
+            if paused is None:
+                continue
+            if pause is None or (isinstance(paused, (int, float)) and now - paused <= pause):
+                del stored["paused"]  # a short lull (the charge tapering off): the same stretch
+                changed = True
+                continue
+        known = stored is not None and stored.get("state") is not None
         timeline[name] = {
             "state": state,
             "since": now,
