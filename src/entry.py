@@ -1252,7 +1252,11 @@ class Default(WorkerEntrypoint):
         voltage = run.get("voltage")
         timeline = await self.track(
             grid={"state": logic.grid_presence(voltage), "exact": True},
-            battery={"state": logic.battery_direction(run.get("soc"), run.get("battery")), "exact": True},
+            battery={
+                "state": logic.battery_direction(run.get("soc"), run.get("battery")),
+                "exact": True,
+                "pause": logic.BATTERY_PAUSE_SECONDS,
+            },
             boiler={"state": plug, "wh": energy if plug == logic.ON else None},
         )
         now = time.time()  # after track(): a state first seen just now must not be in the future
@@ -1400,7 +1404,11 @@ class Default(WorkerEntrypoint):
         # during the gap, so it gets no exact start (and so no duration).
         await self.track(
             grid={"state": logic.grid_presence(voltage), "exact": not after_gap},
-            battery={"state": logic.battery_direction(reading.soc, reading.battery), "exact": not after_gap},
+            battery={
+                "state": logic.battery_direction(reading.soc, reading.battery),
+                "exact": not after_gap,
+                "pause": logic.BATTERY_PAUSE_SECONDS,
+            },
         )
 
         try:
