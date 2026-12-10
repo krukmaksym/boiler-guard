@@ -92,11 +92,16 @@ in [webhook mode](#instant-replies-telegram-webhook-optional)) with:
   grid voltage squared when it isn't heating right now).
 
 The battery's time counts from its last change of direction (charging ↔
-discharging), so the taper near full doesn't restart it; a change first seen
-after a gap in Deye's data shows no duration. These times live in the
-`PlugState` Durable Object. A duration appears once the bot has seen that state
-begin (a change it observed, or a switch it made); before that, e.g. right after
-a deploy, the line shows no duration rather than a misleading "понад 3 хв".
+discharging), so the taper near full doesn't restart it; full or idle for over
+10 min (`BATTERY_PAUSE_SECONDS`) ends it, so the next charge or discharge starts
+afresh instead of continuing one from hours before. A change first seen after a
+gap in Deye's data of up to 10 min (`TRACK_EXACT_GAP_SECONDS`: a limit pause, a
+late upload) counts from when it was seen, so it starts at most that late; after
+a longer gap it shows no duration, as it may have happened any time during it.
+These times live in the `PlugState` Durable Object. A duration appears once the
+bot has seen that state begin (a change it observed, or a switch it made);
+before that, e.g. right after a deploy, the line shows no duration rather than a
+misleading "понад 3 хв".
 `/start` or `/help` explain what it does.
 
 The power line tells whether the boiler is actually heating: from 20 W up it

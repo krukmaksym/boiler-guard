@@ -1616,6 +1616,25 @@ class DurationsTest(EntryTestCase):
         self.at(worker, 225.0, 60)
         self.assertIn("💡 Світло є 10 хв", await self.status(worker))
 
+    async def test_a_change_seen_after_a_short_data_gap_keeps_its_duration(self):
+        """The 16:12 screenshot: a few minutes without data (a Deye limit pause) as the
+        outage began hid how long it had lasted."""
+        worker = self.worker({entry.DESIRED_KEY: logic.OFF})
+        state = {}
+        self.at(worker, 230.0, 0, battery=-30.0)
+        await worker.check(state, [], {})
+        fetch = worker.deye_reading
+        self.at(worker, None, 1)
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(problem=("limit", "backing off")))
+        await worker.check(state, [], {})
+        worker.deye_reading = fetch
+        self.at(worker, 0.0, 5, battery=640.0)
+        await worker.check(state, [], {})  # first seen 4 min into the gap
+        self.at(worker, 0.0, 65, battery=640.0)
+        text = await self.status(worker)
+        self.assertIn("⚡️ Світла немає 1 год (мережа 0 В)", text)
+        self.assertIn("розряджається 1 год: 640 Вт", text)
+
     async def test_heating_time_uses_the_measured_power_while_heating(self):
         worker = self.worker({entry.DESIRED_KEY: logic.OFF}, plug=logic.OFF)
         self.energy = 100.0

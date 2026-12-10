@@ -173,6 +173,26 @@ class TimelineTest(unittest.TestCase):
         logic.track(timeline, {"boiler": {"state": "off"}}, 600.0)
         self.assertFalse(timeline["boiler"]["exact"])  # switched by hand: noticed later
 
+    def test_track_battery_pause(self):
+        pause = logic.BATTERY_PAUSE_SECONDS
+
+        def seen(timeline, state, now):
+            return logic.track(timeline, {"battery": {"state": state, "exact": True, "pause": pause}}, now)
+
+        timeline = {"battery": {"state": "discharging", "since": 0.0, "exact": True, "wh": None}}
+        self.assertTrue(seen(timeline, None, 100.0))  # full/idle: the stretch pauses
+        self.assertEqual(timeline["battery"]["paused"], 100.0)
+        self.assertFalse(seen(timeline, None, 200.0))  # already paused: no write
+        self.assertTrue(seen(timeline, "discharging", 100.0 + pause))  # a short lull: same stretch
+        self.assertEqual(timeline["battery"]["since"], 0.0)
+        self.assertNotIn("paused", timeline["battery"])
+        # Full overnight, then an outage: a new stretch, not the evening's one.
+        seen(timeline, None, 1000.0)
+        self.assertTrue(seen(timeline, "discharging", 1001.0 + pause))
+        self.assertEqual(
+            timeline["battery"], {"state": "discharging", "since": 1001.0 + pause, "exact": True, "wh": None}
+        )
+
 
 class HysteresisTest(unittest.TestCase):
     def test_thresholds(self):
