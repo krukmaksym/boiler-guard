@@ -1,14 +1,11 @@
 {
   "name": "boiler-guard",
   "private": true,
-  "description": "wrangler is a dependency so the deploy job can install it alone (npm ci --omit=dev) in the job that holds the Cloudflare token; markdownlint-cli2 is the docs linter, dev-only and run by the separate CI docs job (.markdownlint-cli2.jsonc). Both are pinned exactly so npx --no-install only ever runs reviewed code. ws is overridden past GHSA-37g9-w4hg-h9qr until wrangler's miniflare picks up a fixed version; undici needs no override since wrangler 4.168.0 pins 7.30.2, past GHSA-4qv8-2p9j-2685 / GHSA-f72v-6w45-q472 / GHSA-xjj6-f33q-929c.",
+  "description": "wrangler is a dependency so the deploy job can install it alone (npm ci --omit=dev) in the job that holds the Cloudflare token; markdownlint-cli2 is the docs linter, dev-only and run by the separate CI docs job (.markdownlint-cli2.jsonc). Both are pinned exactly so npx --no-install only ever runs reviewed code. No overrides are needed: wrangler's own pins (undici 7.30.2, miniflare's ws 8.23.1) are past GHSA-4qv8-2p9j-2685 / GHSA-f72v-6w45-q472 / GHSA-xjj6-f33q-929c and GHSA-37g9-w4hg-h9qr; CI's npm audit flags any regression.",
   "dependencies": {
     "wrangler": "4.171.0"
   },
   "devDependencies": {
     "markdownlint-cli2": "0.24.2"
-  },
-  "overrides": {
-    "ws": "8.23.1"
   }
 }
