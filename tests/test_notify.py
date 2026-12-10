@@ -79,6 +79,27 @@ class BlindTest(unittest.TestCase):
         self.assertIsNone(notify.on_voltage(state, 230.0, T0 + 120))
         self.assertEqual(state, {})
 
+    def test_return_is_told_after_a_status_reply_said_no_data(self):
+        """Only the reply's own read failed: the cron had no gap, yet the family saw
+        "no data" and hears when it's back, counted from the reply."""
+        recovered = notify.on_voltage({}, 230.0, T0 + 60, watched=T0)
+        self.assertIn("знову надходять", recovered)
+        self.assertIn("не було 1 хв", recovered)
+
+    def test_a_short_cron_gap_with_a_status_reply_counts_from_the_earlier(self):
+        state = {}
+        notify.on_voltage(state, None, T0)  # under 5 min: no alert of its own
+        recovered = notify.on_voltage(state, 230.0, T0 + 3 * 60, watched=T0 + 2 * 60)
+        self.assertIn("не було 3 хв", recovered)
+        self.assertEqual(state, {})
+
+    def test_status_watch_and_blind_alert_give_one_message(self):
+        state = {}
+        notify.on_voltage(state, None, T0)
+        notify.on_voltage(state, None, T0 + 5 * 60)  # the blind alert
+        recovered = notify.on_voltage(state, 230.0, T0 + 20 * 60, watched=T0 + 10 * 60)
+        self.assertIn("не було 20 хв", recovered)
+
 
 class SwitchTest(unittest.TestCase):
     def test_grid_lost_and_back(self):

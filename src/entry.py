@@ -75,6 +75,10 @@ VERIFY_OFF_SECONDS = 180
 # announced. Kept in the Durable Object alone: KV is eventually consistent, and the
 # command path must never rewrite the cron's notify state (see close_off_episode).
 OFF_CLOSED_KEY = "state:off_closed"
+# When a /status reply (or the panel) said Deye had no data, so the cron's next
+# trustworthy reading tells the chat the data is back. In the Durable Object for the
+# same reason as OFF_CLOSED_KEY.
+DATA_WATCH_KEY = "state:data_watch"
 NOTIFY_KEY = "state:notify"
 OFFSET_KEY = "telegram:offset"
 LAST_UPDATE_KEY = "telegram:last_update"  # webhook: highest update_id handled (replay guard)
@@ -140,7 +144,9 @@ def not_worth_retrying(exc):
 # The plug state is kept in one Durable Object instead of KV: KV is eventually
 # consistent (a read elsewhere can return a value up to ~60 s old), which could end
 # the cooldown early or miss an admin's hold. Everything else stays in KV.
-PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY})
+PLUG_KEYS = frozenset(
+    {DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY, DATA_WATCH_KEY}
+)
 PLUG_OBJECT_NAME = "plug"  # one object per Worker: there is one plug
 MIGRATED_KEY = "migrated_from_kv"  # set once the KV values were copied over
 EXPIRES_SUFFIX = "|expires"  # epoch seconds after which a value counts as gone
@@ -211,16 +217,18 @@ class PlugState(DurableObject):
             await storage.delete(key + EXPIRES_SUFFIX)
 
     async def delete_value(self, key):
-        """Deletes the value; "1" when there was one, else "" (so callers can skip work)."""
+        """Deletes the value and returns it, "" when there was none (so callers can skip
+        work, or read and clear a value in one call)."""
         self._check(key)
         await self._ready()
         storage = self.ctx.storage
-        existed = bool(await storage.get(key))
-        if existed:  # nothing to delete costs no storage write (called every minute in outages)
+        value = await storage.get(key)
+        existed = bool(value)
+        if existed:  # nothing to delete costs no storage write (called every minute)
             await storage.delete(key)
         if await storage.get(key + EXPIRES_SUFFIX) is not None:
             await storage.delete(key + EXPIRES_SUFFIX)
-        return "1" if existed else ""
+        return str(value) if existed else ""
 
     async def track(self, updates, now):
         """Apply observations (JSON, see logic.track) to the timeline and return it as
@@ -856,6 +864,37 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             log(f"off episode not recorded: {type(exc).__name__}")
 
+    async def watch_for_data(self):
+        """A reply just told the chat Deye has no data: have the cron tell it when a
+        trustworthy reading arrives (take_data_watch). The first such reply's time is
+        kept. In the Durable Object, like close_off_episode, never the notify state.
+        Best effort, with one retry on a fresh stub (a single DO call can drop)."""
+        for attempt in range(2):
+            try:
+                if not await self.plug().get_value(DATA_WATCH_KEY):
+                    await self.plug().put_value(DATA_WATCH_KEY, str(time.time()), 0)
+                return
+            except Exception as exc:
+                if attempt or not_worth_retrying(exc):
+                    log(f"data watch not recorded: {type(exc).__name__}")
+                    return
+                log(f"data watch write failed ({type(exc).__name__}); retrying once")
+                await asyncio.sleep(0.5)
+
+    async def take_data_watch(self):
+        """When a reply said there was no data (and forget it), or None. One call, so it
+        costs a single Durable Object read on the runs with data. A store error leaves
+        the watch for the next run."""
+        try:
+            value = await self.plug().delete_value(DATA_WATCH_KEY)
+        except Exception as exc:
+            log(f"data watch unreadable: {type(exc).__name__}")
+            return None
+        try:
+            return float(value) if value else None
+        except ValueError:
+            return None
+
     async def off_closed_since(self):
         """When the admin last closed an off episode with ✅, or None. A store error
         raises: going on without the record would ask Shelly and take a plug switched
@@ -1006,6 +1045,8 @@ class Default(WorkerEntrypoint):
         if not (status or boiler):
             return
         snapshot = await self.status_snapshot(run)
+        if snapshot["voltage"] is None:
+            await self.watch_for_data()  # the reply says "no data": tell when it's back
         if status:
             text = bot.status_message(**snapshot)
             await self.send_telegram(text, reply_to=status["reply_to"])
@@ -1380,7 +1421,8 @@ class Default(WorkerEntrypoint):
         reason = problem and problem[0]
         # Logged with every trusted reading: the record MAX_DATA_AGE_SECONDS is set from.
         age_text = f", data {reading.data_age:.0f}s old" if reading.data_age is not None else ""
-        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
+        watched = await self.take_data_watch() if voltage is not None else None
+        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age, watched))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
             passed = logic.blind_threshold_passed(blind_for, blind_limits, state.get("blind_forced", 0))

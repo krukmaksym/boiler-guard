@@ -248,11 +248,13 @@ WEBHOOK_PROBLEM_MESSAGES = {
 # Each takes the state dict and returns a message (or None), updating state in place.
 
 
-def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=None):
+def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=None, watched=None):
     """Track how long Deye has been unavailable (voltage None). reason: why, as a
     BLIND_REASONS code, named in the alert; the recovery message says how long it lasted.
     blind_off_seconds: after this long without data the boiler is switched off (0:
-    never); the alert says how soon that is. data_age: see blind_message."""
+    never); the alert says how soon that is. data_age: see blind_message.
+    watched: when a /status reply said there was no data (None: none did). The family
+    was told then, so the data's return is told too, even before the 5-minute alert."""
     if voltage is None:
         since = state.setdefault("blind_since", now)
         if not state.get("blind_notified") and now - since >= BLIND_AFTER_SECONDS:
@@ -263,7 +265,11 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
     notified = state.pop("blind_notified", False)
     state.pop("blind_forced", None)  # entry.check's record of forced Deye calls this gap
     since = state.pop("blind_since", now)
-    return blind_recovered_message(voltage, now - since) if notified else None
+    if watched is not None:
+        # The gap seen in /status may be one this cron never had (only the reply's own
+        # read failed): it is counted from whichever came first.
+        since = min(since, watched)
+    return blind_recovered_message(voltage, now - since) if notified or watched is not None else None
 
 
 RESUME_FAILED_MESSAGE = (
