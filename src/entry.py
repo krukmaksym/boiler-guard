@@ -1037,6 +1037,7 @@ class Default(WorkerEntrypoint):
         thresholds = self.thresholds()
         reading = await self.deye_reading(secrets)
         run.update(reading._asdict())
+        run["on_demand"] = True  # not the cron's reading: see guard_has_data
         if reading.voltage is not None:
             previous = (await self.saved_desired())[1]
             disconnected = logic.relay_open(reading.relay) is True
@@ -1056,6 +1057,7 @@ class Default(WorkerEntrypoint):
             "voltage": run.get("voltage"),
             # Why there's no voltage, as the blind alert names it (None: unknown or not needed).
             "no_data_reason": notify.BLIND_REASONS.get(problem[0]) if problem else None,
+            "guard_has_data": await self.guard_has_data(run),
             "plug": plug,
             "soc": run.get("soc"),
             "battery": run.get("battery"),
@@ -1093,6 +1095,17 @@ class Default(WorkerEntrypoint):
             **self.reply_limits(with_off=True),
             "durations": await self.durations(run, plug, power, energy),
         }
+
+    async def guard_has_data(self, run):
+        """Whether the cron's last run had a trustworthy reading, when this invocation's
+        own on-demand read failed (else None: the reading shown is the guard's). One
+        failed /status read says nothing about the guard: the cron reads Deye on its own
+        every minute and marks a gap with "blind_since" in the notify state. None when
+        that state can't be read."""
+        if run.get("voltage") is not None or not run.get("on_demand"):
+            return None
+        state = await self.load_notify_state()
+        return None if state is None else "blind_since" not in state
 
     def max_data_age(self):
         """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""

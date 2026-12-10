@@ -205,6 +205,21 @@ class StatusMessageTest(unittest.TestCase):
         self.assertNotIn("Батарея", text)
         self.assertIn("тимчасово не працює", text)
 
+    def test_failed_reply_read_while_the_guard_has_data(self):
+        # Only this reply's own Deye read failed: the every-minute check still reads Deye.
+        text = bot.status_message(
+            None, "off", None, no_data_reason="Deye Cloud не відповідає", guard_has_data=True
+        )
+        self.assertIn(
+            "Для цієї відповіді не вдалося отримати дані від інвертора Deye: Deye Cloud не відповідає", text
+        )
+        self.assertIn("🛡 Автоматичний захист працює", text)
+        self.assertNotIn("тимчасово не працює", text)
+        for unknown in (False, None):  # the guard is without data too, or nobody knows
+            text = bot.status_message(None, "off", None, guard_has_data=unknown)
+            self.assertIn("Немає свіжих даних", text)
+            self.assertIn("тимчасово не працює", text)
+
     def test_power_line(self):
         heating = bot.status_message(226.0, "on", 90.0, power=1712.4)
         self.assertIn("⚡️ Потужність: 1712 Вт (гріє воду)", heating)

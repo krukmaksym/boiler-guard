@@ -2190,6 +2190,42 @@ class DeyeLimitTest(EntryTestCase):
         self.assertIn("ліміт API", bot.status_message(**snapshot))
 
 
+class StatusWithoutDataTest(EntryTestCase):
+    """A /status whose own Deye read fails says protection is down only if the cron's
+    check is without data too (its notify state has "blind_since")."""
+
+    UNREACHABLE = logic.Reading(problem=("unreachable", "TimeoutError"))
+
+    async def status(self, notify_state=None, run=None):
+        state = {} if notify_state is None else {entry.NOTIFY_KEY: json.dumps(notify_state)}
+        worker = self.worker(state)
+        worker.deye_reading = mock.AsyncMock(return_value=self.UNREACHABLE)
+        return bot.status_message(**await worker.status_snapshot({} if run is None else run))
+
+    async def test_on_demand_failure_while_the_cron_has_data(self):
+        for state in (None, {"error": "x"}):  # no notify state yet, or one without a gap
+            text = await self.status(state)
+            self.assertIn("Для цієї відповіді не вдалося отримати дані", text)
+            self.assertIn("Deye Cloud не відповідає", text)
+            self.assertIn("🛡 Автоматичний захист працює", text)
+
+    async def test_on_demand_failure_while_the_cron_is_blind(self):
+        text = await self.status({"blind_since": 1000.0})
+        self.assertIn("Немає свіжих даних", text)
+        self.assertIn("тимчасово не працює", text)
+
+    async def test_unreadable_notify_state_is_taken_as_down(self):
+        worker = self.worker()
+        worker.deye_reading = mock.AsyncMock(return_value=self.UNREACHABLE)
+        worker.load_notify_state = mock.AsyncMock(return_value=None)
+        self.assertIn("тимчасово не працює", bot.status_message(**await worker.status_snapshot({})))
+
+    async def test_the_crons_own_failed_reading_is_down(self):
+        # Polling mode: the reply shows the cron run's reading, which had no voltage.
+        text = await self.status(None, run={"voltage": None, "problem": ("unreachable", "x")})
+        self.assertIn("тимчасово не працює", text)
+
+
 class DeyeTokenWithoutKvTest(EntryTestCase):
     """A KV outage must not blind the guard (no token) or make it log in every minute."""
 
