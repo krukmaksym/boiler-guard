@@ -210,11 +210,11 @@ def on_blind_off(state, now, blind_for, switched, cooldown_minutes=0):
     return blind_off_message(blind_for, switched, cooldown_minutes)
 
 
-def blind_recovered_message(voltage, lasted):
-    return (
-        f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}). "
-        f"Їх не було {duration_text(lasted)}. Захист бойлера працює."
-    )
+def blind_recovered_message(voltage, lasted=None):
+    """lasted: how long the guard had no data; None when it never lacked any (only a
+    /status reply's own read failed), so no gap is named."""
+    gap = f" Їх не було {duration_text(lasted)}." if lasted is not None else ""
+    return f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}).{gap} Захист бойлера працює."
 
 
 def error_message(detail):
@@ -254,7 +254,9 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
     blind_off_seconds: after this long without data the boiler is switched off (0:
     never); the alert says how soon that is. data_age: see blind_message.
     watched: when a /status reply said there was no data (None: none did). The family
-    was told then, so the data's return is told too, even before the 5-minute alert."""
+    was told then, so the data's return is told too, even before the 5-minute alert.
+    If this check never lost data (only the reply's own read failed), no gap is named:
+    the reply itself said the every-minute check had data."""
     if voltage is None:
         since = state.setdefault("blind_since", now)
         if not state.get("blind_notified") and now - since >= BLIND_AFTER_SECONDS:
@@ -264,12 +266,14 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
         return None
     notified = state.pop("blind_notified", False)
     state.pop("blind_forced", None)  # entry.check's record of forced Deye calls this gap
+    had_gap = "blind_since" in state
     since = state.pop("blind_since", now)
-    if watched is not None:
-        # The gap seen in /status may be one this cron never had (only the reply's own
-        # read failed): it is counted from whichever came first.
-        since = min(since, watched)
-    return blind_recovered_message(voltage, now - since) if notified or watched is not None else None
+    if not (notified or watched is not None):
+        return None
+    if not had_gap:
+        return blind_recovered_message(voltage)
+    # A /status reply may have said "no data" before this check's own gap began.
+    return blind_recovered_message(voltage, now - (since if watched is None else min(since, watched)))
 
 
 RESUME_FAILED_MESSAGE = (

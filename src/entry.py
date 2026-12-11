@@ -216,6 +216,15 @@ class PlugState(DurableObject):
         else:
             await storage.delete(key + EXPIRES_SUFFIX)
 
+    async def put_if_absent(self, key, value):
+        """Writes the value only when the key has none (or an expired one); "1" when it
+        wrote. One call, so another request's delete_value can't run between the check
+        and the write: input gates hold new requests while storage calls are pending."""
+        if await self.get_value(key):
+            return ""
+        await self.put_value(key, value)
+        return "1"
+
     async def delete_value(self, key):
         """Deletes the value and returns it, "" when there was none (so callers can skip
         work, or read and clear a value in one call)."""
@@ -868,11 +877,13 @@ class Default(WorkerEntrypoint):
         """A reply just told the chat Deye has no data: have the cron tell it when a
         trustworthy reading arrives (take_data_watch). The first such reply's time is
         kept. In the Durable Object, like close_off_episode, never the notify state.
-        Best effort, with one retry on a fresh stub (a single DO call can drop)."""
+        Set in one call (put_if_absent): a check and a write apart could see an older
+        watch, skip the write, and lose this reply's follow-up when the cron took that
+        watch in between. Best effort, with one retry on a fresh stub (a single DO call
+        can drop; a retry after a write that went through only finds it set)."""
         for attempt in range(2):
             try:
-                if not await self.plug().get_value(DATA_WATCH_KEY):
-                    await self.plug().put_value(DATA_WATCH_KEY, str(time.time()), 0)
+                await self.plug().put_if_absent(DATA_WATCH_KEY, str(time.time()))
                 return
             except Exception as exc:
                 if attempt or not_worth_retrying(exc):
@@ -1142,11 +1153,17 @@ class Default(WorkerEntrypoint):
         own on-demand read failed (else None: the reading shown is the guard's). One
         failed /status read says nothing about the guard: the cron reads Deye on its own
         every minute and marks a gap with "blind_since" in the notify state. None when
-        that state can't be read."""
+        that state can't be read, or when the cron's runs are failing ("error"): its
+        reading may be fine, but the reply would claim protection works.
+        The state is read from KV, which is eventually consistent: in the first minute
+        or so of a gap this can still say True. The next cron run corrects it, and the
+        5-minute alert doesn't depend on it."""
         if run.get("voltage") is not None or not run.get("on_demand"):
             return None
         state = await self.load_notify_state()
-        return None if state is None else "blind_since" not in state
+        if state is None or "error" in state:
+            return None
+        return "blind_since" not in state
 
     def max_data_age(self):
         """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""

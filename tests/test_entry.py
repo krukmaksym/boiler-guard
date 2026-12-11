@@ -2203,11 +2203,18 @@ class StatusWithoutDataTest(EntryTestCase):
         return bot.status_message(**await worker.status_snapshot({} if run is None else run))
 
     async def test_on_demand_failure_while_the_cron_has_data(self):
-        for state in (None, {"error": "x"}):  # no notify state yet, or one without a gap
+        for state in (None, {"off_since": 1000.0}):  # no notify state yet, or one without a gap
             text = await self.status(state)
             self.assertIn("Для цієї відповіді не вдалося отримати дані", text)
             self.assertIn("Deye Cloud не відповідає", text)
             self.assertIn("🛡 Автоматичний захист працює", text)
+
+    async def test_failing_cron_runs_are_not_called_working(self):
+        """The cron read Deye but its runs fail (store, Shelly): "error" without a gap.
+        The reply must not claim protection works."""
+        text = await self.status({"error": {"sig": "ApiError", "at": 1000.0}})
+        self.assertIn("Немає свіжих даних", text)
+        self.assertIn("тимчасово не працює", text)
 
     async def test_on_demand_failure_while_the_cron_is_blind(self):
         text = await self.status({"blind_since": 1000.0})
@@ -2297,6 +2304,34 @@ class DataWatchTest(EntryTestCase):
         self.assertNotIn(entry.DATA_WATCH_KEY, worker.plug_data)
         self.assertEqual(await self.cron(worker, state, 1160, logic.Reading(5.5)), [])  # once
 
+    async def test_the_watch_is_set_in_one_store_call(self):
+        """A reply that finds an older watch can't skip its write and then lose it to a
+        cron run taking that watch in between: check and write are one DO request."""
+        worker = self.chat_worker()
+        store = worker.plug()
+        get, put = store.get_value, store.put_value
+
+        async def get_value(key):
+            self.assertNotEqual(key, entry.DATA_WATCH_KEY, "checked apart from the write")
+            return await get(key)
+
+        async def put_value(key, value, ttl=0):
+            self.assertNotEqual(key, entry.DATA_WATCH_KEY, "written apart from the check")
+            return await put(key, value, ttl)
+
+        store.get_value, store.put_value = get_value, put_value
+        store.put_if_absent = mock.AsyncMock(return_value="1")
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        store.put_if_absent.assert_awaited_once_with(entry.DATA_WATCH_KEY, "1000")
+
+    async def test_put_if_absent_keeps_an_existing_value(self):
+        store = FakeNamespace().get("plug")
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1000"), "1")
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1100"), "")
+        self.assertEqual(await store.get_value(entry.DATA_WATCH_KEY), "1000")
+        await store.delete_value(entry.DATA_WATCH_KEY)
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1200"), "1")
+
     async def test_the_first_unanswered_reply_is_kept(self):
         worker = self.chat_worker()
         await self.ask_status(worker, 1000, self.NO_DATA)
@@ -2317,12 +2352,11 @@ class DataWatchTest(EntryTestCase):
 
     async def test_a_store_error_never_breaks_the_reply_or_the_run(self):
         worker, state = self.chat_worker(), {}
-        store, put, delete = worker.plug(), worker.plug().put_value, worker.plug().delete_value
-        store.put_value = mock.AsyncMock(side_effect=RuntimeError("Network connection lost."))
+        store, delete = worker.plug(), worker.plug().delete_value
+        store.put_if_absent = mock.AsyncMock(side_effect=RuntimeError("Network connection lost."))
         await self.ask_status(worker, 1000, self.NO_DATA)
         self.assertEqual(len(self.sent), 1)  # the reply still went out
-        self.assertEqual(store.put_value.await_count, 2)  # retried once
-        store.put_value = put
+        self.assertEqual(store.put_if_absent.await_count, 2)  # retried once
 
         async def failing_delete(key):
             if key == entry.DATA_WATCH_KEY:

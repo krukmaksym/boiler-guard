@@ -81,10 +81,11 @@ class BlindTest(unittest.TestCase):
 
     def test_return_is_told_after_a_status_reply_said_no_data(self):
         """Only the reply's own read failed: the cron had no gap, yet the family saw
-        "no data" and hears when it's back, counted from the reply."""
+        "no data" and hears when it's back. No gap is named: the guard never had one."""
         recovered = notify.on_voltage({}, 230.0, T0 + 60, watched=T0)
-        self.assertIn("знову надходять", recovered)
-        self.assertIn("не було 1 хв", recovered)
+        self.assertEqual(
+            recovered, "✅ Дані від інвертора Deye знову надходять (мережа 230 В). Захист бойлера працює."
+        )
 
     def test_a_short_cron_gap_with_a_status_reply_counts_from_the_earlier(self):
         state = {}
