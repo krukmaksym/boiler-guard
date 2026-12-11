@@ -94,6 +94,17 @@ class BlindTest(unittest.TestCase):
         self.assertIn("не було 3 хв", recovered)
         self.assertEqual(state, {})
 
+    def test_no_protection_claim_while_the_runs_fail(self):
+        """The previous run failed ("error"): data is back, but protection isn't said
+        to work; on_success says so once a run gets through."""
+        error = {"sig": "ApiError", "at": T0}
+        for state, gap_named in (({"error": error}, False), ({"error": error, "blind_since": T0}, True)):
+            recovered = notify.on_voltage(state, 230.0, T0 + 120, watched=T0 + 60)
+            self.assertIn("знову надходять", recovered)
+            self.assertNotIn("Захист бойлера працює", recovered)
+            self.assertEqual("Їх не було" in recovered, gap_named)
+            self.assertIn("error", state)  # left for on_success
+
     def test_status_watch_and_blind_alert_give_one_message(self):
         state = {}
         notify.on_voltage(state, None, T0)

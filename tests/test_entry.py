@@ -2332,6 +2332,24 @@ class DataWatchTest(EntryTestCase):
         await store.delete_value(entry.DATA_WATCH_KEY)
         self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1200"), "1")
 
+    async def test_while_runs_fail_the_return_does_not_claim_protection(self):
+        """A reply during failing runs says protection is down; the follow-up must not
+        contradict it. When the run then succeeds, the recovery note goes out with it."""
+        worker = self.chat_worker()
+        failing = {"error": {"sig": "ApiError", "at": 900.0}}
+        worker.env.STATE.data[entry.NOTIFY_KEY] = json.dumps(failing)
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        self.assertIn("тимчасово не працює", self.sent[0])
+        self.sent.clear()
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(5.5))
+        with mock.patch.object(entry.time, "time", return_value=1100):
+            await worker.scheduled(None)
+        back = [m for m in self.sent if "знову надходять" in m]
+        self.assertEqual(len(back), 1)
+        self.assertNotIn("Захист бойлера працює", back[0])
+        self.assertIn(entry.notify.RECOVERED_MESSAGE, self.sent)  # this run got through
+        self.assertLess(self.sent.index(back[0]), self.sent.index(entry.notify.RECOVERED_MESSAGE))
+
     async def test_the_first_unanswered_reply_is_kept(self):
         worker = self.chat_worker()
         await self.ask_status(worker, 1000, self.NO_DATA)

@@ -210,11 +210,14 @@ def on_blind_off(state, now, blind_for, switched, cooldown_minutes=0):
     return blind_off_message(blind_for, switched, cooldown_minutes)
 
 
-def blind_recovered_message(voltage, lasted=None):
+def blind_recovered_message(voltage, lasted=None, working=True):
     """lasted: how long the guard had no data; None when it never lacked any (only a
-    /status reply's own read failed), so no gap is named."""
+    /status reply's own read failed), so no gap is named. working: False while the
+    guard's runs are failing, so the message doesn't claim protection works (the error
+    alert stands; on_success says when the runs recover)."""
     gap = f" Їх не було {duration_text(lasted)}." if lasted is not None else ""
-    return f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}).{gap} Захист бойлера працює."
+    tail = " Захист бойлера працює." if working else ""
+    return f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}).{gap}{tail}"
 
 
 def error_message(detail):
@@ -270,10 +273,12 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
     since = state.pop("blind_since", now)
     if not (notified or watched is not None):
         return None
+    working = "error" not in state  # the previous run failed: don't claim protection works
     if not had_gap:
-        return blind_recovered_message(voltage)
+        return blind_recovered_message(voltage, working=working)
     # A /status reply may have said "no data" before this check's own gap began.
-    return blind_recovered_message(voltage, now - (since if watched is None else min(since, watched)))
+    lasted = now - (since if watched is None else min(since, watched))
+    return blind_recovered_message(voltage, lasted, working)
 
 
 RESUME_FAILED_MESSAGE = (
