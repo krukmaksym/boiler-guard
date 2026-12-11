@@ -79,6 +79,39 @@ class BlindTest(unittest.TestCase):
         self.assertIsNone(notify.on_voltage(state, 230.0, T0 + 120))
         self.assertEqual(state, {})
 
+    def test_return_is_told_after_a_status_reply_said_no_data(self):
+        """Only the reply's own read failed: the cron had no gap, yet the family saw
+        "no data" and hears when it's back. No gap is named: the guard never had one."""
+        recovered = notify.on_voltage({}, 230.0, T0 + 60, watched=T0)
+        self.assertEqual(
+            recovered, "✅ Дані від інвертора Deye знову надходять (мережа 230 В). Захист бойлера працює."
+        )
+
+    def test_a_short_cron_gap_with_a_status_reply_counts_from_the_earlier(self):
+        state = {}
+        notify.on_voltage(state, None, T0)  # under 5 min: no alert of its own
+        recovered = notify.on_voltage(state, 230.0, T0 + 3 * 60, watched=T0 + 2 * 60)
+        self.assertIn("не було 3 хв", recovered)
+        self.assertEqual(state, {})
+
+    def test_no_protection_claim_while_the_runs_fail(self):
+        """The previous run failed ("error"): data is back, but protection isn't said
+        to work; on_success says so once a run gets through."""
+        error = {"sig": "ApiError", "at": T0}
+        for state, gap_named in (({"error": error}, False), ({"error": error, "blind_since": T0}, True)):
+            recovered = notify.on_voltage(state, 230.0, T0 + 120, watched=T0 + 60)
+            self.assertIn("знову надходять", recovered)
+            self.assertNotIn("Захист бойлера працює", recovered)
+            self.assertEqual("Їх не було" in recovered, gap_named)
+            self.assertIn("error", state)  # left for on_success
+
+    def test_status_watch_and_blind_alert_give_one_message(self):
+        state = {}
+        notify.on_voltage(state, None, T0)
+        notify.on_voltage(state, None, T0 + 5 * 60)  # the blind alert
+        recovered = notify.on_voltage(state, 230.0, T0 + 20 * 60, watched=T0 + 10 * 60)
+        self.assertIn("не було 20 хв", recovered)
+
 
 class SwitchTest(unittest.TestCase):
     def test_grid_lost_and_back(self):

@@ -75,6 +75,10 @@ VERIFY_OFF_SECONDS = 180
 # announced. Kept in the Durable Object alone: KV is eventually consistent, and the
 # command path must never rewrite the cron's notify state (see close_off_episode).
 OFF_CLOSED_KEY = "state:off_closed"
+# When a /status reply (or the panel) said Deye had no data, so the cron's next
+# trustworthy reading tells the chat the data is back. In the Durable Object for the
+# same reason as OFF_CLOSED_KEY.
+DATA_WATCH_KEY = "state:data_watch"
 NOTIFY_KEY = "state:notify"
 OFFSET_KEY = "telegram:offset"
 LAST_UPDATE_KEY = "telegram:last_update"  # webhook: highest update_id handled (replay guard)
@@ -140,7 +144,9 @@ def not_worth_retrying(exc):
 # The plug state is kept in one Durable Object instead of KV: KV is eventually
 # consistent (a read elsewhere can return a value up to ~60 s old), which could end
 # the cooldown early or miss an admin's hold. Everything else stays in KV.
-PLUG_KEYS = frozenset({DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY})
+PLUG_KEYS = frozenset(
+    {DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY, DATA_WATCH_KEY}
+)
 PLUG_OBJECT_NAME = "plug"  # one object per Worker: there is one plug
 MIGRATED_KEY = "migrated_from_kv"  # set once the KV values were copied over
 EXPIRES_SUFFIX = "|expires"  # epoch seconds after which a value counts as gone
@@ -210,17 +216,28 @@ class PlugState(DurableObject):
         else:
             await storage.delete(key + EXPIRES_SUFFIX)
 
+    async def put_if_absent(self, key, value):
+        """Writes the value only when the key has none (or an expired one); "1" when it
+        wrote. One call, so another request's delete_value can't run between the check
+        and the write: input gates hold new requests while storage calls are pending."""
+        if await self.get_value(key):
+            return ""
+        await self.put_value(key, value)
+        return "1"
+
     async def delete_value(self, key):
-        """Deletes the value; "1" when there was one, else "" (so callers can skip work)."""
+        """Deletes the value and returns it, "" when there was none (so callers can skip
+        work, or read and clear a value in one call)."""
         self._check(key)
         await self._ready()
         storage = self.ctx.storage
-        existed = bool(await storage.get(key))
-        if existed:  # nothing to delete costs no storage write (called every minute in outages)
+        value = await storage.get(key)
+        existed = bool(value)
+        if existed:  # nothing to delete costs no storage write (called every minute)
             await storage.delete(key)
         if await storage.get(key + EXPIRES_SUFFIX) is not None:
             await storage.delete(key + EXPIRES_SUFFIX)
-        return "1" if existed else ""
+        return str(value) if existed else ""
 
     async def track(self, updates, now):
         """Apply observations (JSON, see logic.track) to the timeline and return it as
@@ -856,6 +873,39 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             log(f"off episode not recorded: {type(exc).__name__}")
 
+    async def watch_for_data(self):
+        """A reply just told the chat Deye has no data: have the cron tell it when a
+        trustworthy reading arrives (take_data_watch). The first such reply's time is
+        kept. In the Durable Object, like close_off_episode, never the notify state.
+        Set in one call (put_if_absent): a check and a write apart could see an older
+        watch, skip the write, and lose this reply's follow-up when the cron took that
+        watch in between. Best effort, with one retry on a fresh stub (a single DO call
+        can drop; a retry after a write that went through only finds it set)."""
+        for attempt in range(2):
+            try:
+                await self.plug().put_if_absent(DATA_WATCH_KEY, str(time.time()))
+                return
+            except Exception as exc:
+                if attempt or not_worth_retrying(exc):
+                    log(f"data watch not recorded: {type(exc).__name__}")
+                    return
+                log(f"data watch write failed ({type(exc).__name__}); retrying once")
+                await asyncio.sleep(0.5)
+
+    async def take_data_watch(self):
+        """When a reply said there was no data (and forget it), or None. One call, so it
+        costs a single Durable Object read on the runs with data. A store error leaves
+        the watch for the next run."""
+        try:
+            value = await self.plug().delete_value(DATA_WATCH_KEY)
+        except Exception as exc:
+            log(f"data watch unreadable: {type(exc).__name__}")
+            return None
+        try:
+            return float(value) if value else None
+        except ValueError:
+            return None
+
     async def off_closed_since(self):
         """When the admin last closed an off episode with ✅, or None. A store error
         raises: going on without the record would ask Shelly and take a plug switched
@@ -1006,6 +1056,8 @@ class Default(WorkerEntrypoint):
         if not (status or boiler):
             return
         snapshot = await self.status_snapshot(run)
+        if snapshot["voltage"] is None:
+            await self.watch_for_data()  # the reply says "no data": tell when it's back
         if status:
             text = bot.status_message(**snapshot)
             await self.send_telegram(text, reply_to=status["reply_to"])
@@ -1037,6 +1089,7 @@ class Default(WorkerEntrypoint):
         thresholds = self.thresholds()
         reading = await self.deye_reading(secrets)
         run.update(reading._asdict())
+        run["on_demand"] = True  # not the cron's reading: see guard_has_data
         if reading.voltage is not None:
             previous = (await self.saved_desired())[1]
             disconnected = logic.relay_open(reading.relay) is True
@@ -1056,6 +1109,7 @@ class Default(WorkerEntrypoint):
             "voltage": run.get("voltage"),
             # Why there's no voltage, as the blind alert names it (None: unknown or not needed).
             "no_data_reason": notify.BLIND_REASONS.get(problem[0]) if problem else None,
+            "guard_has_data": await self.guard_has_data(run),
             "plug": plug,
             "soc": run.get("soc"),
             "battery": run.get("battery"),
@@ -1093,6 +1147,23 @@ class Default(WorkerEntrypoint):
             **self.reply_limits(with_off=True),
             "durations": await self.durations(run, plug, power, energy),
         }
+
+    async def guard_has_data(self, run):
+        """Whether the cron's last run had a trustworthy reading, when this invocation's
+        own on-demand read failed (else None: the reading shown is the guard's). One
+        failed /status read says nothing about the guard: the cron reads Deye on its own
+        every minute and marks a gap with "blind_since" in the notify state. None when
+        that state can't be read, or when the cron's runs are failing ("error"): its
+        reading may be fine, but the reply would claim protection works.
+        The state is read from KV, which is eventually consistent: in the first minute
+        or so of a gap this can still say True. The next cron run corrects it, and the
+        5-minute alert doesn't depend on it."""
+        if run.get("voltage") is not None or not run.get("on_demand"):
+            return None
+        state = await self.load_notify_state()
+        if state is None or "error" in state:
+            return None
+        return "blind_since" not in state
 
     def max_data_age(self):
         """MAX_DATA_AGE_SECONDS: readings older than this aren't trusted."""
@@ -1367,7 +1438,8 @@ class Default(WorkerEntrypoint):
         reason = problem and problem[0]
         # Logged with every trusted reading: the record MAX_DATA_AGE_SECONDS is set from.
         age_text = f", data {reading.data_age:.0f}s old" if reading.data_age is not None else ""
-        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age))
+        watched = await self.take_data_watch() if voltage is not None else None
+        outbox.append(notify.on_voltage(state, voltage, now, reason, blind_off, reading.data_age, watched))
         if voltage is None:
             blind_for = now - state.get("blind_since", now)
             passed = logic.blind_threshold_passed(blind_for, blind_limits, state.get("blind_forced", 0))

@@ -924,7 +924,7 @@ class PlugStateTest(EntryTestCase):
         self.assertEqual(await store.delete_value(entry.ON_PENDING_KEY), "")
         storage.delete.assert_not_awaited()
         namespace.data[entry.ON_PENDING_KEY] = "123"
-        self.assertEqual(await store.delete_value(entry.ON_PENDING_KEY), "1")
+        self.assertEqual(await store.delete_value(entry.ON_PENDING_KEY), "123")  # the deleted value
         storage.delete.assert_awaited_once_with(entry.ON_PENDING_KEY)
 
     async def test_the_migrated_flag_is_read_once(self):
@@ -2190,6 +2190,49 @@ class DeyeLimitTest(EntryTestCase):
         self.assertIn("ліміт API", bot.status_message(**snapshot))
 
 
+class StatusWithoutDataTest(EntryTestCase):
+    """A /status whose own Deye read fails says protection is down only if the cron's
+    check is without data too (its notify state has "blind_since")."""
+
+    UNREACHABLE = logic.Reading(problem=("unreachable", "TimeoutError"))
+
+    async def status(self, notify_state=None, run=None):
+        state = {} if notify_state is None else {entry.NOTIFY_KEY: json.dumps(notify_state)}
+        worker = self.worker(state)
+        worker.deye_reading = mock.AsyncMock(return_value=self.UNREACHABLE)
+        return bot.status_message(**await worker.status_snapshot({} if run is None else run))
+
+    async def test_on_demand_failure_while_the_cron_has_data(self):
+        for state in (None, {"off_since": 1000.0}):  # no notify state yet, or one without a gap
+            text = await self.status(state)
+            self.assertIn("Для цієї відповіді не вдалося отримати дані", text)
+            self.assertIn("Deye Cloud не відповідає", text)
+            self.assertIn("🛡 Автоматичний захист працює", text)
+
+    async def test_failing_cron_runs_are_not_called_working(self):
+        """The cron read Deye but its runs fail (store, Shelly): "error" without a gap.
+        The reply must not claim protection works."""
+        text = await self.status({"error": {"sig": "ApiError", "at": 1000.0}})
+        self.assertIn("Немає свіжих даних", text)
+        self.assertIn("тимчасово не працює", text)
+
+    async def test_on_demand_failure_while_the_cron_is_blind(self):
+        text = await self.status({"blind_since": 1000.0})
+        self.assertIn("Немає свіжих даних", text)
+        self.assertIn("тимчасово не працює", text)
+
+    async def test_unreadable_notify_state_is_taken_as_down(self):
+        worker = self.worker()
+        worker.deye_reading = mock.AsyncMock(return_value=self.UNREACHABLE)
+        worker.load_notify_state = mock.AsyncMock(return_value=None)
+        self.assertIn("тимчасово не працює", bot.status_message(**await worker.status_snapshot({})))
+
+    async def test_the_crons_own_failed_reading_is_down(self):
+        # Polling mode: the reply shows the cron run's reading, which had no voltage.
+        text = await self.status(None, run={"voltage": None, "problem": ("unreachable", "x")})
+        self.assertIn("тимчасово не працює", text)
+
+
 class DeyeTokenWithoutKvTest(EntryTestCase):
     """A KV outage must not blind the guard (no token) or make it log in every minute."""
 
@@ -2214,6 +2257,132 @@ class DeyeTokenWithoutKvTest(EntryTestCase):
             with self.assertRaises(logic.ApiError):
                 await worker.deye_token(SECRETS)
         self.assertEqual(worker.deye_post.await_count, 1)
+
+
+class DataWatchTest(EntryTestCase):
+    """A /status reply saying Deye has no data makes the cron tell when data is back."""
+
+    NO_DATA = logic.Reading(problem=("unreachable", "AbortError"))
+
+    def chat_worker(self):
+        worker = self.worker({entry.DESIRED_KEY: logic.OFF}, plug=logic.OFF)
+        worker.env.TELEGRAM_BOT_TOKEN = "123456789:" + "A" * 35
+        worker.env.TELEGRAM_CHAT_ID = "-100"
+        self.sent = []
+
+        async def send_telegram(text, reply_to=None, markup=None):
+            self.sent.append(text)
+            return True
+
+        worker.send_telegram = send_telegram
+        return worker
+
+    async def ask_status(self, worker, at, reading):
+        worker.deye_reading = mock.AsyncMock(return_value=reading)
+        update = {"message": {"chat": {"id": -100}, "message_id": 7, "from": {"id": 1}, "text": "/status"}}
+        with mock.patch.object(entry.time, "time", return_value=at):
+            await worker.handle_updates([update], {}, live=True)
+
+    async def cron(self, worker, state, at, reading):
+        worker.deye_reading = mock.AsyncMock(return_value=reading)
+        outbox = []
+        with mock.patch.object(entry.time, "time", return_value=at):
+            await worker.check(state, outbox, {})
+        return [m for m in outbox if m]
+
+    async def test_no_data_reply_is_followed_by_the_return_message(self):
+        worker, state = self.chat_worker(), {}
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        self.assertIn("\n❔ ", self.sent[0])  # the reply's "no data" line, either wording
+        self.assertEqual(worker.plug_data[entry.DATA_WATCH_KEY], "1000")
+        # The cron's own blind runs keep the watch; the first one with data tells.
+        self.assertEqual(await self.cron(worker, state, 1030, self.NO_DATA), [])
+        self.assertIn(entry.DATA_WATCH_KEY, worker.plug_data)
+        told = await self.cron(worker, state, 1100, logic.Reading(5.5))
+        self.assertEqual(len(told), 1)
+        self.assertIn("знову надходять", told[0])
+        self.assertNotIn(entry.DATA_WATCH_KEY, worker.plug_data)
+        self.assertEqual(await self.cron(worker, state, 1160, logic.Reading(5.5)), [])  # once
+
+    async def test_the_watch_is_set_in_one_store_call(self):
+        """A reply that finds an older watch can't skip its write and then lose it to a
+        cron run taking that watch in between: check and write are one DO request."""
+        worker = self.chat_worker()
+        store = worker.plug()
+        get, put = store.get_value, store.put_value
+
+        async def get_value(key):
+            self.assertNotEqual(key, entry.DATA_WATCH_KEY, "checked apart from the write")
+            return await get(key)
+
+        async def put_value(key, value, ttl=0):
+            self.assertNotEqual(key, entry.DATA_WATCH_KEY, "written apart from the check")
+            return await put(key, value, ttl)
+
+        store.get_value, store.put_value = get_value, put_value
+        store.put_if_absent = mock.AsyncMock(return_value="1")
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        store.put_if_absent.assert_awaited_once_with(entry.DATA_WATCH_KEY, "1000")
+
+    async def test_put_if_absent_keeps_an_existing_value(self):
+        store = FakeNamespace().get("plug")
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1000"), "1")
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1100"), "")
+        self.assertEqual(await store.get_value(entry.DATA_WATCH_KEY), "1000")
+        await store.delete_value(entry.DATA_WATCH_KEY)
+        self.assertEqual(await store.put_if_absent(entry.DATA_WATCH_KEY, "1200"), "1")
+
+    async def test_while_runs_fail_the_return_does_not_claim_protection(self):
+        """A reply during failing runs says protection is down; the follow-up must not
+        contradict it. When the run then succeeds, the recovery note goes out with it."""
+        worker = self.chat_worker()
+        failing = {"error": {"sig": "ApiError", "at": 900.0}}
+        worker.env.STATE.data[entry.NOTIFY_KEY] = json.dumps(failing)
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        self.assertIn("тимчасово не працює", self.sent[0])
+        self.sent.clear()
+        worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(5.5))
+        with mock.patch.object(entry.time, "time", return_value=1100):
+            await worker.scheduled(None)
+        back = [m for m in self.sent if "знову надходять" in m]
+        self.assertEqual(len(back), 1)
+        self.assertNotIn("Захист бойлера працює", back[0])
+        self.assertIn(entry.notify.RECOVERED_MESSAGE, self.sent)  # this run got through
+        self.assertLess(self.sent.index(back[0]), self.sent.index(entry.notify.RECOVERED_MESSAGE))
+
+    async def test_the_first_unanswered_reply_is_kept(self):
+        worker = self.chat_worker()
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        await self.ask_status(worker, 1100, self.NO_DATA)
+        self.assertEqual(worker.plug_data[entry.DATA_WATCH_KEY], "1000")
+
+    async def test_a_reply_with_data_sets_no_watch(self):
+        worker = self.chat_worker()
+        await self.ask_status(worker, 1000, logic.Reading(230.0, soc=80.0, load=0.0))
+        self.assertNotIn(entry.DATA_WATCH_KEY, worker.plug_data)
+
+    async def test_after_the_blind_alert_the_return_is_told_once(self):
+        worker, state = self.chat_worker(), {"blind_since": 400, "blind_notified": True}
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        told = await self.cron(worker, state, 1600, logic.Reading(5.5))
+        self.assertEqual(len([m for m in told if "знову надходять" in m]), 1)
+        self.assertIn("не було 20 хв", told[0])
+
+    async def test_a_store_error_never_breaks_the_reply_or_the_run(self):
+        worker, state = self.chat_worker(), {}
+        store, delete = worker.plug(), worker.plug().delete_value
+        store.put_if_absent = mock.AsyncMock(side_effect=RuntimeError("Network connection lost."))
+        await self.ask_status(worker, 1000, self.NO_DATA)
+        self.assertEqual(len(self.sent), 1)  # the reply still went out
+        self.assertEqual(store.put_if_absent.await_count, 2)  # retried once
+
+        async def failing_delete(key):
+            if key == entry.DATA_WATCH_KEY:
+                raise RuntimeError("Network connection lost.")
+            return await delete(key)
+
+        store.delete_value = failing_delete
+        self.assertEqual(await self.cron(worker, state, 1100, logic.Reading(5.5)), [])  # the run goes on
 
 
 class WebhookReplayTest(EntryTestCase):

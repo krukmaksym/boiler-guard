@@ -331,6 +331,7 @@ def status_message(
     empty_seconds=None,
     empty_percent=None,
     no_data_reason=None,
+    guard_has_data=None,
 ):
     """wait_seconds: how long the voltage must still stay in range before the boiler
     switches back on after a switch-off (None: not waiting; 0: the wait is over). battery:
@@ -346,7 +347,10 @@ def status_message(
     Deye's measured grid current (A), shown with it.
     full_seconds: time until the battery is full at its charging power; empty_seconds:
     until it falls to empty_percent (the inverter's shutdown charge) at its discharging
-    power. no_data_reason: why Deye gave no voltage, shown when there is none."""
+    power. no_data_reason: why Deye gave no voltage, shown when there is none.
+    guard_has_data: without a voltage, whether the every-minute check still gets data
+    from Deye (True: only this reply's own read failed, so protection works; None:
+    unknown or not asked, so it's taken as down)."""
     durations = durations or {}
     grid_for = for_text(durations.get("grid"))
     lines = ["📊 Поточний стан"]
@@ -356,7 +360,10 @@ def status_message(
     condition = logic.grid_condition(voltage, off_below, high_off)
     if condition is None:
         reason = f": {no_data_reason}" if voltage is None and no_data_reason else ""
-        lines.append(f"❔ Немає свіжих даних від інвертора Deye{reason}")
+        if voltage is None and guard_has_data:
+            lines.append(f"❔ Для цієї відповіді не вдалося отримати дані від інвертора Deye{reason}")
+        else:
+            lines.append(f"❔ Немає свіжих даних від інвертора Deye{reason}")
     elif condition == "lost":
         lines.append(f"⚡️ Світла немає{grid_for} (мережа {voltage:.0f} В)")
     elif condition == "low":
@@ -420,7 +427,9 @@ def status_message(
                 f", з батареї ≈{load_amps:.0f} А" if on_battery else f", з батареї було б ≈{load_amps:.0f} А"
             )
         lines.append(line)
-    if voltage is None:
+    if voltage is None and guard_has_data:
+        lines.append("🛡 Автоматичний захист працює: щохвилинна перевірка отримує дані від Deye")
+    elif voltage is None:
         lines.append("⚠️ Автоматичний захист тимчасово не працює")
     else:
         lines.append("🛡 Автоматичний захист працює")

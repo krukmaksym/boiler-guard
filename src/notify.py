@@ -210,11 +210,14 @@ def on_blind_off(state, now, blind_for, switched, cooldown_minutes=0):
     return blind_off_message(blind_for, switched, cooldown_minutes)
 
 
-def blind_recovered_message(voltage, lasted):
-    return (
-        f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}). "
-        f"Їх не було {duration_text(lasted)}. Захист бойлера працює."
-    )
+def blind_recovered_message(voltage, lasted=None, working=True):
+    """lasted: how long the guard had no data; None when it never lacked any (only a
+    /status reply's own read failed), so no gap is named. working: False while the
+    guard's runs are failing, so the message doesn't claim protection works (the error
+    alert stands; on_success says when the runs recover)."""
+    gap = f" Їх не було {duration_text(lasted)}." if lasted is not None else ""
+    tail = " Захист бойлера працює." if working else ""
+    return f"✅ Дані від інвертора Deye знову надходять (мережа {_v(voltage)}).{gap}{tail}"
 
 
 def error_message(detail):
@@ -248,11 +251,15 @@ WEBHOOK_PROBLEM_MESSAGES = {
 # Each takes the state dict and returns a message (or None), updating state in place.
 
 
-def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=None):
+def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=None, watched=None):
     """Track how long Deye has been unavailable (voltage None). reason: why, as a
     BLIND_REASONS code, named in the alert; the recovery message says how long it lasted.
     blind_off_seconds: after this long without data the boiler is switched off (0:
-    never); the alert says how soon that is. data_age: see blind_message."""
+    never); the alert says how soon that is. data_age: see blind_message.
+    watched: when a /status reply said there was no data (None: none did). The family
+    was told then, so the data's return is told too, even before the 5-minute alert.
+    If this check never lost data (only the reply's own read failed), no gap is named:
+    the reply itself said the every-minute check had data."""
     if voltage is None:
         since = state.setdefault("blind_since", now)
         if not state.get("blind_notified") and now - since >= BLIND_AFTER_SECONDS:
@@ -262,8 +269,16 @@ def on_voltage(state, voltage, now, reason=None, blind_off_seconds=0, data_age=N
         return None
     notified = state.pop("blind_notified", False)
     state.pop("blind_forced", None)  # entry.check's record of forced Deye calls this gap
+    had_gap = "blind_since" in state
     since = state.pop("blind_since", now)
-    return blind_recovered_message(voltage, now - since) if notified else None
+    if not (notified or watched is not None):
+        return None
+    working = "error" not in state  # the previous run failed: don't claim protection works
+    if not had_gap:
+        return blind_recovered_message(voltage, working=working)
+    # A /status reply may have said "no data" before this check's own gap began.
+    lasted = now - (since if watched is None else min(since, watched))
+    return blind_recovered_message(voltage, lasted, working)
 
 
 RESUME_FAILED_MESSAGE = (
