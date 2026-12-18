@@ -83,10 +83,10 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
 - If the desired state is unchanged since the last run, stop. No Shelly call
   (except for 3 minutes after an admin's manual off, see
   [`/boiler`](docs/telegram.md#controlling-the-boiler-boiler-admin-only)).
-- Otherwise poll Shelly Cloud `/device/status`, and send `/device/relay/control`
-  only if the plug's real state differs. If grid returns while an admin holds
-  the boiler off, it stays off. Then save the new desired state in the
-  `PlugState` Durable Object (see [Security](#security)).
+- Otherwise poll Shelly Cloud `/device/status`, and send the v2 switch command
+  (`/v2/devices/api/set/switch`) only if the plug's real state differs. If grid
+  returns while an admin holds the boiler off, it stays off. Then save the new
+  desired state in the `PlugState` Durable Object (see [Security](#security)).
 - If Shelly is offline, nothing is saved, so the next run retries.
 - Switching **off** never depends on the saved state: it is always safe, so a grid
   loss or the no-data fail-safe switches the boiler off even when the `PlugState`
