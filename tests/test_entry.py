@@ -1950,6 +1950,55 @@ class ShellyPacingTest(EntryTestCase):
         self.assertIn("plug", run)  # so a status reply this run waits before calling again
 
 
+class ShellyRequestTest(EntryTestCase):
+    """The real Default.shelly, with http_json answering from a list."""
+
+    def call(self, path, *answers, **params):
+        worker = entry.Default(None, types.SimpleNamespace())
+        replies = list(answers)
+        self.http = mock.AsyncMock(side_effect=lambda *a, **k: replies.pop(0))
+        self.enterContext(mock.patch.object(entry, "http_json", self.http))
+        return worker.shelly(path, SECRETS, **params)
+
+    def sent(self):
+        (url,), kwargs = self.http.await_args
+        return url, kwargs
+
+    async def test_a_switch_goes_to_the_v2_api_as_json(self):
+        data = await self.call(entry.SHELLY_CONTROL_PATH, (200, None), channel="0", turn=logic.ON)
+        self.assertEqual(data, {"isok": True})  # v2 answers 200 with no body
+        url, kwargs = self.sent()
+        self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/v2/devices/api/set/switch")
+        self.assertNotIn("auth_key", url)  # the key stays out of URLs
+        self.assertEqual(kwargs["headers"], {"Content-Type": "application/json"})
+        self.assertEqual(
+            json.loads(kwargs["body"]),
+            {"id": SECRETS["DEVICE_ID"], "auth_key": SECRETS["SHELLY_AUTH_KEY"], "channel": 0, "on": True},
+        )
+
+    async def test_switching_off_sends_on_false(self):
+        await self.call(entry.SHELLY_CONTROL_PATH, (200, None), channel=0, turn=logic.OFF)
+        self.assertIs(json.loads(self.sent()[1]["body"])["on"], False)
+
+    async def test_a_failed_switch_raises_with_shellys_error_code(self):
+        answer = (400, {"error": "DEVICE_OFFLINE", "data": {"messages": ["offline"]}})
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 400, DEVICE_OFFLINE"):
+            await self.call(entry.SHELLY_CONTROL_PATH, answer, channel=0, turn=logic.ON)
+        self.assertEqual(self.http.await_count, 1)
+
+    async def test_a_status_read_stays_on_v1_as_a_form(self):
+        status = shelly_status(True)
+        self.assertEqual(await self.call("/device/status", (200, status)), status)
+        url, kwargs = self.sent()
+        self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/device/status")
+        self.assertNotIn("auth_key", url)
+        self.assertEqual(kwargs["headers"], {"Content-Type": "application/x-www-form-urlencoded"})
+
+    async def test_a_401_on_a_status_read_raises(self):
+        with self.assertRaisesRegex(logic.ApiError, r"/device/status failed \(HTTP 401\)"):
+            await self.call("/device/status", (401, None))
+
+
 class DeyeLoginBackoffTest(EntryTestCase):
     async def login(self, status, data):
         worker = self.worker()

@@ -92,6 +92,9 @@ WEBHOOK_CHECK_SECONDS = 3600  # webhook mode: getWebhookInfo once an hour (on th
 COOLDOWN_KEY = "telegram:cooldown:{kind}"  # webhook: when status / the panel was last sent
 STATUS_COOLDOWN_SECONDS = 10  # each of them at most this often (on-demand Deye/Shelly reads)
 REQUEST_TIMEOUT_MS = 15000
+# Shelly cloud's v2 switch command. Shelly refuses the v1 /device/relay/control with
+# HTTP 401 while v1 status reads (/device/status) still work.
+SHELLY_CONTROL_PATH = "/v2/devices/api/set/switch"
 NOTIFY_TIMEOUT_MS = 10000
 
 
@@ -789,7 +792,30 @@ class Default(WorkerEntrypoint):
     # --- Shelly -----------------------------------------------------------
 
     async def shelly(self, path, secrets, **params):
-        # POST form body keeps auth_key out of URLs and request logs.
+        """POST to Shelly cloud; the parsed response (a switch's is {"isok": True}).
+
+        The switch command (SHELLY_CONTROL_PATH, with channel= and turn=) is v2 and
+        takes a JSON body; status reads are v1 and take a form. Both carry auth_key
+        in the body, which keeps it out of URLs and request logs."""
+        if path == SHELLY_CONTROL_PATH:
+            body = json.dumps(
+                {
+                    "id": secrets["DEVICE_ID"],
+                    "auth_key": secrets["SHELLY_AUTH_KEY"],
+                    "channel": int(params["channel"]),
+                    "on": params["turn"] == logic.ON,
+                }
+            )
+            status, data = await http_json(
+                f"https://{secrets['SHELLY_HOST']}{SHELLY_CONTROL_PATH}",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=body,
+            )
+            if status != 200:  # v2 reports success by the status alone, with no body
+                error = data.get("error") if isinstance(data, dict) else None
+                raise logic.ApiError(f"Shelly switch failed (HTTP {status}, {str(error)[:40]})")
+            return {"isok": True}
         form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"], **params}
         status, data = await http_json(
             f"https://{secrets['SHELLY_HOST']}{path}",
@@ -822,7 +848,7 @@ class Default(WorkerEntrypoint):
         actual, plug_data = await self.read_plug(secrets, channel, run)
         if actual == logic.ON:
             await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
-            await self.shelly("/device/relay/control", secrets, channel=channel, turn=logic.OFF)
+            await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=logic.OFF)
             run["plug"] = logic.OFF
         return actual, plug_data
 
@@ -1253,7 +1279,7 @@ class Default(WorkerEntrypoint):
                     return bot.CONTROL_FAILED_MESSAGE
                 if actual != target:
                     await asyncio.sleep(1.1)
-                    await self.shelly("/device/relay/control", secrets, channel=channel, turn=target)
+                    await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=target)
                     log(f"admin control: switched plug {actual} -> {target}")
                     switched = True
                 run["plug"] = target
@@ -1673,7 +1699,7 @@ class Default(WorkerEntrypoint):
                 held, target = True, logic.OFF
                 log("admin held the boiler off while this run was deciding")
         if actual != target:
-            await self.shelly("/device/relay/control", secrets, channel=channel, turn=target)
+            await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=target)
             run["plug"] = target
             log(f"grid {voltage:.1f}V, relay={relay!r}{age_text}: switched plug {actual} -> {target}")
         else:
