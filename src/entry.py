@@ -92,9 +92,9 @@ WEBHOOK_CHECK_SECONDS = 3600  # webhook mode: getWebhookInfo once an hour (on th
 COOLDOWN_KEY = "telegram:cooldown:{kind}"  # webhook: when status / the panel was last sent
 STATUS_COOLDOWN_SECONDS = 10  # each of them at most this often (on-demand Deye/Shelly reads)
 REQUEST_TIMEOUT_MS = 15000
-SHELLY_CONTROL_PATH = "/device/relay/control"
-# Pauses before retrying a switch command that Shelly cloud answered with 401.
-SHELLY_CONTROL_RETRY_SECONDS = (3, 6)
+# Shelly cloud's v2 switch command. Shelly refuses the v1 /device/relay/control with
+# HTTP 401 while v1 status reads (/device/status) still work.
+SHELLY_CONTROL_PATH = "/v2/devices/api/set/switch"
 NOTIFY_TIMEOUT_MS = 10000
 
 
@@ -792,23 +792,37 @@ class Default(WorkerEntrypoint):
     # --- Shelly -----------------------------------------------------------
 
     async def shelly(self, path, secrets, **params):
-        # POST form body keeps auth_key out of URLs and request logs.
-        form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"], **params}
-        # Shelly cloud sometimes answers a switch command with 401 right after a
-        # status read that the same key passed. Turning to on/off is idempotent, so
-        # retry it after a pause. A 401 on a read is a real auth failure: not retried.
-        delays = SHELLY_CONTROL_RETRY_SECONDS if path == SHELLY_CONTROL_PATH else ()
-        for attempt in range(len(delays) + 1):
-            status, data = await http_json(
-                f"https://{secrets['SHELLY_HOST']}{path}",
-                method="POST",
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                body=urlencode(form),
+        """POST to Shelly cloud; the parsed response (a switch's is {"isok": True}).
+
+        The switch command (SHELLY_CONTROL_PATH, with channel= and turn=) is v2 and
+        takes a JSON body; status reads are v1 and take a form. Both carry auth_key
+        in the body, which keeps it out of URLs and request logs."""
+        if path == SHELLY_CONTROL_PATH:
+            body = json.dumps(
+                {
+                    "id": secrets["DEVICE_ID"],
+                    "auth_key": secrets["SHELLY_AUTH_KEY"],
+                    "channel": int(params["channel"]),
+                    "on": params["turn"] == logic.ON,
+                }
             )
-            if status != 401 or attempt == len(delays):
-                break
-            log(f"Shelly {path} got HTTP 401; retrying in {delays[attempt]}s")
-            await asyncio.sleep(delays[attempt])
+            status, data = await http_json(
+                f"https://{secrets['SHELLY_HOST']}{SHELLY_CONTROL_PATH}",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=body,
+            )
+            if status != 200:  # v2 reports success by the status alone, with no body
+                error = data.get("error") if isinstance(data, dict) else None
+                raise logic.ApiError(f"Shelly switch failed (HTTP {status}, {str(error)[:40]})")
+            return {"isok": True}
+        form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"], **params}
+        status, data = await http_json(
+            f"https://{secrets['SHELLY_HOST']}{path}",
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body=urlencode(form),
+        )
         if status != 200 or not isinstance(data, dict) or not data.get("isok"):
             raise logic.ApiError(f"Shelly {path} failed (HTTP {status})")
         return data

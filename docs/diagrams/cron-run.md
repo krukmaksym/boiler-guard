@@ -34,7 +34,7 @@ flowchart TD
     status --> online{Plug online?}
     online -->|no| retry[Alert; save nothing, retry next run]
     online -->|yes| differs{Real state differs from target?}
-    differs -->|yes| control[Shelly /device/relay/control]
+    differs -->|yes| control[Shelly v2 set/switch]
     differs -->|no| desiredOff{Desired state off?}
     control --> desiredOff
     desiredOff -->|yes| alert[Queue switch-off alert]

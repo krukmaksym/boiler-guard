@@ -32,6 +32,6 @@ flowchart LR
     entry <--> KV
 
     entry -->|grid voltage, relay, battery| Deye[("Deye Cloud")]
-    entry -->|status, relay control| Shelly[("Shelly Cloud")]
+    entry -->|status v1, switch v2| Shelly[("Shelly Cloud")]
     entry -->|alerts, replies, getUpdates| Telegram[("Telegram Bot API")]
 ```

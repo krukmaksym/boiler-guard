@@ -83,10 +83,10 @@ Every minute, poll Deye Cloud `/v1.0/device/latest` and read `GridVoltageL1L2`
 - If the desired state is unchanged since the last run, stop. No Shelly call
   (except for 3 minutes after an admin's manual off, see
   [`/boiler`](docs/telegram.md#controlling-the-boiler-boiler-admin-only)).
-- Otherwise poll Shelly Cloud `/device/status`, and send `/device/relay/control`
-  only if the plug's real state differs. If grid returns while an admin holds
-  the boiler off, it stays off. Then save the new desired state in the
-  `PlugState` Durable Object (see [Security](#security)).
+- Otherwise poll Shelly Cloud `/device/status`, and send the v2 switch command
+  (`/v2/devices/api/set/switch`) only if the plug's real state differs. If grid
+  returns while an admin holds the boiler off, it stays off. Then save the new
+  desired state in the `PlugState` Durable Object (see [Security](#security)).
 - If Shelly is offline, nothing is saved, so the next run retries.
 - Switching **off** never depends on the saved state: it is always safe, so a grid
   loss or the no-data fail-safe switches the boiler off even when the `PlugState`
@@ -226,8 +226,9 @@ python3 -I scripts/deye_keys.py .prod.vars relay   # filter is optional
   [docs/telegram.md](docs/telegram.md)). Without `TELEGRAM_WEBHOOK_SECRET`
   every request gets a 404; preview URLs are off.
 - The Shelly auth key is sent in a POST body (never a URL) and only to
-  `*.shelly.cloud`. Ideally use a Shelly account that holds only this plug: the
-  key can't be scoped.
+  `*.shelly.cloud`. Shelly's v2 docs put it in the query string, but v2 accepts
+  it in the JSON body too, so the switch command keeps it there. Ideally use a
+  Shelly account that holds only this plug: the key can't be scoped.
 - Outbound requests time out after 15 s and never follow redirects.
 - A failed Deye login backs off for 15 minutes (no account lockout from retry
   loops), and so does a fresh token that Deye refuses right away. A login Deye
@@ -460,6 +461,11 @@ npx --no-install markdownlint-cli2
 
 - Cloud-dependent: if your internet goes down together with the grid, the
   Worker can't reach Shelly.
+- Shelly Cloud API versions: the plug is switched through the v2 API, because
+  Shelly started refusing v1 `/device/relay/control` with HTTP 401 (2026-12-18).
+  Status reads still use v1 `/device/status`, which Shelly marks as deprecated
+  too; if reads start failing the same way, they need to move to
+  `/v2/devices/api/get`.
 - Switching isn't instant: the logger uploads about every 70 s and the Worker
   runs once a minute, so a grid change usually takes 1–3 minutes to act on. When
   Deye Cloud serves delayed data (4–5 minutes old on 2026-12-05) it takes
