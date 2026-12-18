@@ -1950,6 +1950,46 @@ class ShellyPacingTest(EntryTestCase):
         self.assertIn("plug", run)  # so a status reply this run waits before calling again
 
 
+class ShellyControlRetryTest(EntryTestCase):
+    """The real Default.shelly, with http_json answering from a list."""
+
+    def call(self, path, *answers):
+        worker = entry.Default(None, types.SimpleNamespace())
+        replies = list(answers)
+        http = mock.AsyncMock(side_effect=lambda *a, **k: replies.pop(0))
+        sleep = mock.AsyncMock()
+        self.enterContext(mock.patch.object(entry, "http_json", http))
+        self.enterContext(mock.patch.object(entry.asyncio, "sleep", sleep))
+        self.http, self.sleep = http, sleep
+        return worker.shelly(path, SECRETS, channel=0, turn=logic.ON)
+
+    async def test_a_401_on_a_switch_is_retried_and_then_succeeds(self):
+        data = await self.call(entry.SHELLY_CONTROL_PATH, (401, None), (200, {"isok": True}))
+        self.assertEqual(data, {"isok": True})
+        self.assertEqual(self.http.await_count, 2)
+        self.sleep.assert_awaited_once_with(entry.SHELLY_CONTROL_RETRY_SECONDS[0])
+
+    async def test_a_switch_that_keeps_getting_401_fails_after_the_retries(self):
+        attempts = len(entry.SHELLY_CONTROL_RETRY_SECONDS) + 1
+        with self.assertRaisesRegex(logic.ApiError, r"relay/control failed \(HTTP 401\)"):
+            await self.call(entry.SHELLY_CONTROL_PATH, *[(401, None)] * attempts)
+        self.assertEqual(self.http.await_count, attempts)
+        pauses = [c.args[0] for c in self.sleep.await_args_list]
+        self.assertEqual(pauses, list(entry.SHELLY_CONTROL_RETRY_SECONDS))
+
+    async def test_other_switch_errors_are_not_retried(self):
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 500"):
+            await self.call(entry.SHELLY_CONTROL_PATH, (500, None))
+        self.assertEqual(self.http.await_count, 1)
+        self.sleep.assert_not_awaited()
+
+    async def test_a_401_on_a_status_read_is_not_retried(self):
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 401"):
+            await self.call("/device/status", (401, None))
+        self.assertEqual(self.http.await_count, 1)
+        self.sleep.assert_not_awaited()
+
+
 class DeyeLoginBackoffTest(EntryTestCase):
     async def login(self, status, data):
         worker = self.worker()
