@@ -125,16 +125,26 @@ class EntryTestCase(unittest.IsolatedAsyncioTestCase):
         self.plug = plug
         self.power, self.energy = None, None  # what the fake Shelly reports (W, Wh)
 
-        async def shelly(path, secrets, **params):
-            if path == "/device/status":
-                return shelly_status(self.plug == logic.ON, self.power, self.energy)
-            self.switched.append(params["turn"])
-            self.plug = params["turn"]
-            return {"isok": True}
+        async def read(secrets):
+            return shelly_status(self.plug == logic.ON, self.power, self.energy)
 
-        worker.shelly = shelly
+        async def switch(secrets, channel, turn):
+            self.switched.append(turn)
+            self.plug = turn
+
+        worker.shelly_status, worker.shelly_switch = read, switch
         worker.deye_reading = mock.AsyncMock(return_value=logic.Reading(voltage, soc=80.0, load=0.0))
         return worker
+
+
+def no_shelly(worker):
+    """Replace both Shelly calls with mocks, for asserting that neither is made."""
+    worker.shelly_status, worker.shelly_switch = mock.AsyncMock(), mock.AsyncMock()
+
+
+def assert_no_shelly(worker):
+    worker.shelly_status.assert_not_awaited()
+    worker.shelly_switch.assert_not_awaited()
 
 
 class ManualOnTest(EntryTestCase):
@@ -161,13 +171,14 @@ class ManualOnTest(EntryTestCase):
     async def test_a_failed_switch_on_after_the_hold_is_reported_once(self):
         worker = await self.held_with_grid_then_on_while_blind()
         offline = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
-        worker.shelly, state, outbox = offline, {}, []
+        worker.shelly_status, state, outbox = offline, {}, []
         await worker.check(state, outbox, {})
         await worker.check(state, outbox, {})
         self.assertEqual([m for m in outbox if m], [entry.notify.RESUME_FAILED_MESSAGE])
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.HELD_ON)  # retried
 
-        worker.shelly = self.worker(plug=logic.OFF).shelly  # Shelly is back
+        back = self.worker(plug=logic.OFF)  # Shelly is back
+        worker.shelly_status, worker.shelly_switch = back.shelly_status, back.shelly_switch
         await worker.check(state, outbox, {})
         self.assertNotIn("switch_failed", state)
 
@@ -181,9 +192,9 @@ class ManualOnTest(EntryTestCase):
 
     async def test_hold_keeps_the_plug_off_without_polling_shelly(self):
         worker = self.worker({entry.MODE_KEY: logic.OFF, entry.DESIRED_KEY: entry.HELD_ON})
-        worker.shelly = mock.AsyncMock()
+        no_shelly(worker)
         await worker.check({}, [], {})
-        worker.shelly.assert_not_awaited()
+        assert_no_shelly(worker)
 
     async def test_on_on_battery_keeps_the_off_desired_state(self):
         worker = self.worker({entry.MODE_KEY: logic.OFF, entry.DESIRED_KEY: logic.OFF})
@@ -232,9 +243,9 @@ class ProductionHoldTest(EntryTestCase):
     async def test_the_production_hold_does_not_poll_shelly_every_minute(self):
         state = {entry.DESIRED_KEY: entry.HELD_ON}
         worker = self.worker(state, prod_state={entry.MODE_KEY: logic.OFF})
-        worker.shelly = mock.AsyncMock()
+        no_shelly(worker)
         await worker.check({}, [], {})
-        worker.shelly.assert_not_awaited()
+        assert_no_shelly(worker)
 
     async def test_without_a_production_hold_it_switches_on(self):
         worker = self.worker(prod_state={})
@@ -1045,10 +1056,10 @@ class UnreadableStoreTest(EntryTestCase):
     async def test_in_range_or_band_never_switches_without_the_saved_state(self):
         for voltage in (230.0, 207.0):  # in range, then the hysteresis band
             worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
-            worker.shelly = mock.AsyncMock()
+            no_shelly(worker)
             await self.step(worker, {}, 0, voltage, down=True)
             self.assertIsInstance(self.failed, RuntimeError)  # the original error stands
-            worker.shelly.assert_not_awaited()
+            assert_no_shelly(worker)
             self.assertEqual(self.switched, [])
 
     async def test_a_plug_already_off_is_not_commanded_but_still_raises(self):
@@ -1071,15 +1082,15 @@ class UnreadableStoreTest(EntryTestCase):
     async def test_shelly_offline_or_failing_is_retried_next_run(self):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         state = {}
-        good = worker.shelly
-        worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        good = worker.shelly_status
+        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
         told = await self.step(worker, state, 0, 0.0, down=True)
         self.assertEqual(self.switched, [])
         self.assertTrue(any("не вдалося вимкнути бойлер" in m for m in told))
-        worker.shelly = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
+        worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         await self.step(worker, state, 1, 0.0, down=True)
         self.assertEqual(self.switched, [])
-        worker.shelly = good
+        worker.shelly_status = good
         await self.step(worker, state, 2, 0.0, down=True)
         self.assertEqual(self.switched, [logic.OFF])  # retried and switched off
 
@@ -1169,12 +1180,12 @@ class UnreadableStoreTest(EntryTestCase):
         state = {}
         await self.step(worker, state, 0, 0.0, down=True)
         await self.step(worker, state, 10, 230.0, down=True)  # back, store still down
-        good = worker.shelly
-        worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        good = worker.shelly_status
+        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
         await self.step(worker, state, 20, 230.0, down=False)
         self.assertIsInstance(self.failed, logic.ApiError)
         self.assertIn("error", state)  # so the next run checks again
-        worker.shelly = good
+        worker.shelly_status = good
         told = await self.step(worker, state, 21, 230.0, down=False)
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
         self.assertTrue(any("Світла не було 10 хв" in m for m in told))  # the return seen at m10
@@ -1460,19 +1471,19 @@ class UnreadableStoreTest(EntryTestCase):
         )
         state = {"error": {"sig": "x", "at": self.now}, "off_since": self.now - 600}
         calls = []
-        shelly = worker.shelly
+        read = worker.shelly_status
 
-        async def logged(path, secrets, **params):
-            calls.append(path)
-            return await shelly(path, secrets, **params)
+        async def logged(secrets):
+            calls.append("status")
+            return await read(secrets)
 
         async def sleep(seconds):
             calls.append("sleep")
 
-        worker.shelly = logged
+        worker.shelly_status = logged
         with mock.patch.object(entry.asyncio, "sleep", sleep):
             await self.step(worker, state, 0, 230.0, down=False)
-        self.assertEqual(calls, ["/device/status", "sleep", "/device/status"])
+        self.assertEqual(calls, ["status", "sleep", "status"])
 
 
 class MessagesFollowConfigTest(EntryTestCase):
@@ -1768,9 +1779,9 @@ class BlindFailSafeTest(EntryTestCase):
         self.assertEqual(self.switched, [logic.OFF])
         self.assertIn("немає вже 15 хв, тож бойлер вимкнено", told[0])
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
-        worker.shelly = mock.AsyncMock()
+        no_shelly(worker)
         self.assertEqual(await self.run_at(worker, state, 1000 + 16 * 60), [])
-        worker.shelly.assert_not_awaited()  # done: no Shelly call for the rest of the gap
+        assert_no_shelly(worker)  # done: no Shelly call for the rest of the gap
 
     async def test_stale_alert_shows_the_data_age(self):
         worker, state = self.blind_worker(), {}
@@ -1791,20 +1802,20 @@ class BlindFailSafeTest(EntryTestCase):
     async def test_a_boiler_the_guard_already_keeps_off_is_left_alone(self):
         for saved in (entry.COOLDOWN_OFF, entry.HELD_ON, None):
             worker = self.blind_worker({entry.DESIRED_KEY: saved} if saved else {}, plug=logic.OFF)
-            worker.shelly = mock.AsyncMock()
+            no_shelly(worker)
             state = {"blind_since": 0, "blind_notified": True}
             self.assertEqual(await self.run_at(worker, state, 3600), [])
-            worker.shelly.assert_not_awaited()
+            assert_no_shelly(worker)
 
     async def test_shelly_offline_or_failing_is_retried_quietly(self):
         worker, state = self.blind_worker(), {"blind_since": 0, "blind_notified": True}
-        good = worker.shelly
-        worker.shelly = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        good = worker.shelly_status
+        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
         self.assertEqual(await self.run_at(worker, state, 3600), [])
-        worker.shelly = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
+        worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         self.assertEqual(await self.run_at(worker, state, 3660), [])
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], logic.ON)  # not saved: retried
-        worker.shelly = good
+        worker.shelly_status = good
         self.assertEqual(len(await self.run_at(worker, state, 3720)), 1)
         self.assertEqual(self.switched, [logic.OFF])
 
@@ -1944,29 +1955,32 @@ class DeyeReloginTest(EntryTestCase):
 class ShellyPacingTest(EntryTestCase):
     async def test_a_failed_shelly_call_still_counts_for_pacing(self):
         worker = self.worker({entry.VERIFY_OFF_KEY: "1", entry.MODE_KEY: logic.OFF})
-        worker.shelly = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
+        worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         run = {}
         await worker.enforce_hold(SECRETS, 0, run)
         self.assertIn("plug", run)  # so a status reply this run waits before calling again
 
 
 class ShellyRequestTest(EntryTestCase):
-    """The real Default.shelly, with http_json answering from a list."""
+    """The real Default.shelly_status / shelly_switch, with http_json answering once."""
 
-    def call(self, path, *answers, **params):
-        worker = entry.Default(None, types.SimpleNamespace())
-        replies = list(answers)
-        self.http = mock.AsyncMock(side_effect=lambda *a, **k: replies.pop(0))
+    def worker(self, answer):
+        self.http = mock.AsyncMock(return_value=answer)
         self.enterContext(mock.patch.object(entry, "http_json", self.http))
-        return worker.shelly(path, SECRETS, **params)
+        return entry.Default(None, types.SimpleNamespace())
+
+    def switch(self, answer, channel, turn):
+        return self.worker(answer).shelly_switch(SECRETS, channel, turn)
+
+    def read(self, answer):
+        return self.worker(answer).shelly_status(SECRETS)
 
     def sent(self):
         (url,), kwargs = self.http.await_args
         return url, kwargs
 
     async def test_a_switch_goes_to_the_v2_api_as_json(self):
-        data = await self.call(entry.SHELLY_CONTROL_PATH, (200, None), channel="0", turn=logic.ON)
-        self.assertEqual(data, {"isok": True})  # v2 answers 200 with no body
+        self.assertIsNone(await self.switch((200, None), "0", logic.ON))  # v2 answers 200 with no body
         url, kwargs = self.sent()
         self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/v2/devices/api/set/switch")
         self.assertNotIn("auth_key", url)  # the key stays out of URLs
@@ -1977,18 +1991,18 @@ class ShellyRequestTest(EntryTestCase):
         )
 
     async def test_switching_off_sends_on_false(self):
-        await self.call(entry.SHELLY_CONTROL_PATH, (200, None), channel=0, turn=logic.OFF)
+        await self.switch((200, None), 0, logic.OFF)
         self.assertIs(json.loads(self.sent()[1]["body"])["on"], False)
 
     async def test_a_failed_switch_raises_with_shellys_error_code(self):
         answer = (400, {"error": "DEVICE_OFFLINE", "data": {"messages": ["offline"]}})
         with self.assertRaisesRegex(logic.ApiError, r"HTTP 400, DEVICE_OFFLINE"):
-            await self.call(entry.SHELLY_CONTROL_PATH, answer, channel=0, turn=logic.ON)
+            await self.switch(answer, 0, logic.ON)
         self.assertEqual(self.http.await_count, 1)
 
     async def test_a_status_read_stays_on_v1_as_a_form(self):
         status = shelly_status(True)
-        self.assertEqual(await self.call("/device/status", (200, status)), status)
+        self.assertEqual(await self.read((200, status)), status)
         url, kwargs = self.sent()
         self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/device/status")
         self.assertNotIn("auth_key", url)
@@ -1996,7 +2010,7 @@ class ShellyRequestTest(EntryTestCase):
 
     async def test_a_401_on_a_status_read_raises(self):
         with self.assertRaisesRegex(logic.ApiError, r"/device/status failed \(HTTP 401\)"):
-            await self.call("/device/status", (401, None))
+            await self.read((401, None))
 
 
 class DeyeLoginBackoffTest(EntryTestCase):

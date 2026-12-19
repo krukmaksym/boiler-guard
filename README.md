@@ -465,7 +465,9 @@ npx --no-install markdownlint-cli2
   Shelly started refusing v1 `/device/relay/control` with HTTP 401 (2026-12-18).
   Status reads still use v1 `/device/status`, which Shelly marks as deprecated
   too; if reads start failing the same way, they need to move to
-  `/v2/devices/api/get`.
+  `/v2/devices/api/get`. Reads and switches are separate methods in
+  `src/entry.py` (`shelly_status`, `shelly_switch`), so that move changes only
+  `shelly_status` and the status parsers in `src/logic.py`.
 - Switching isn't instant: the logger uploads about every 70 s and the Worker
   runs once a minute, so a grid change usually takes 1–3 minutes to act on. When
   Deye Cloud serves delayed data (4–5 minutes old on 2026-12-05) it takes

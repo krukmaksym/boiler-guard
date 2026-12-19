@@ -92,9 +92,10 @@ WEBHOOK_CHECK_SECONDS = 3600  # webhook mode: getWebhookInfo once an hour (on th
 COOLDOWN_KEY = "telegram:cooldown:{kind}"  # webhook: when status / the panel was last sent
 STATUS_COOLDOWN_SECONDS = 10  # each of them at most this often (on-demand Deye/Shelly reads)
 REQUEST_TIMEOUT_MS = 15000
-# Shelly cloud's v2 switch command. Shelly refuses the v1 /device/relay/control with
-# HTTP 401 while v1 status reads (/device/status) still work.
-SHELLY_CONTROL_PATH = "/v2/devices/api/set/switch"
+# Shelly cloud API paths. Status reads are v1; the switch command is v2, because Shelly
+# refuses the v1 /device/relay/control with HTTP 401 while v1 status reads still work.
+SHELLY_STATUS_PATH = "/device/status"
+SHELLY_SWITCH_PATH = "/v2/devices/api/set/switch"
 NOTIFY_TIMEOUT_MS = 10000
 
 
@@ -791,41 +792,45 @@ class Default(WorkerEntrypoint):
 
     # --- Shelly -----------------------------------------------------------
 
-    async def shelly(self, path, secrets, **params):
-        """POST to Shelly cloud; the parsed response (a switch's is {"isok": True}).
+    async def shelly_status(self, secrets):
+        """Read the plug's status from Shelly cloud (v1, form body): the parsed response.
 
-        The switch command (SHELLY_CONTROL_PATH, with channel= and turn=) is v2 and
-        takes a JSON body; status reads are v1 and take a form. Both carry auth_key
-        in the body, which keeps it out of URLs and request logs."""
-        if path == SHELLY_CONTROL_PATH:
-            body = json.dumps(
-                {
-                    "id": secrets["DEVICE_ID"],
-                    "auth_key": secrets["SHELLY_AUTH_KEY"],
-                    "channel": int(params["channel"]),
-                    "on": params["turn"] == logic.ON,
-                }
-            )
-            status, data = await http_json(
-                f"https://{secrets['SHELLY_HOST']}{SHELLY_CONTROL_PATH}",
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                body=body,
-            )
-            if status != 200:  # v2 reports success by the status alone, with no body
-                error = data.get("error") if isinstance(data, dict) else None
-                raise logic.ApiError(f"Shelly switch failed (HTTP {status}, {str(error)[:40]})")
-            return {"isok": True}
-        form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"], **params}
+        The read path: every switch decision starts here. auth_key goes in the body,
+        which keeps it out of URLs and request logs."""
+        form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"]}
         status, data = await http_json(
-            f"https://{secrets['SHELLY_HOST']}{path}",
+            f"https://{secrets['SHELLY_HOST']}{SHELLY_STATUS_PATH}",
             method="POST",
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             body=urlencode(form),
         )
         if status != 200 or not isinstance(data, dict) or not data.get("isok"):
-            raise logic.ApiError(f"Shelly {path} failed (HTTP {status})")
+            raise logic.ApiError(f"Shelly {SHELLY_STATUS_PATH} failed (HTTP {status})")
         return data
+
+    async def shelly_switch(self, secrets, channel, turn):
+        """Switch the plug's channel to turn (ON/OFF) through Shelly cloud (v2, JSON
+        body). Raises logic.ApiError unless Shelly answers HTTP 200.
+
+        Shelly's v2 docs put auth_key in the query string, but v2 accepts it in the
+        JSON body too, which keeps it out of URLs and request logs."""
+        body = json.dumps(
+            {
+                "id": secrets["DEVICE_ID"],
+                "auth_key": secrets["SHELLY_AUTH_KEY"],
+                "channel": int(channel),
+                "on": turn == logic.ON,
+            }
+        )
+        status, data = await http_json(
+            f"https://{secrets['SHELLY_HOST']}{SHELLY_SWITCH_PATH}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=body,
+        )
+        if status != 200:  # v2 reports success by the status alone, with no body
+            error = data.get("error") if isinstance(data, dict) else None
+            raise logic.ApiError(f"Shelly switch failed (HTTP {status}, {str(error)[:40]})")
 
     async def read_plug(self, secrets, channel, run):
         """Poll Shelly: (actual, plug_data), actual None when offline/unknown. Waits
@@ -834,7 +839,7 @@ class Default(WorkerEntrypoint):
         if "plug" in run:
             await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
         run["plug"] = None  # marks Shelly as called, even if this call fails
-        plug_data = await self.shelly("/device/status", secrets)
+        plug_data = await self.shelly_status(secrets)
         actual = logic.plug_state(plug_data, channel)
         run["plug"] = actual
         return actual, plug_data
@@ -848,7 +853,7 @@ class Default(WorkerEntrypoint):
         actual, plug_data = await self.read_plug(secrets, channel, run)
         if actual == logic.ON:
             await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
-            await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=logic.OFF)
+            await self.shelly_switch(secrets, channel, logic.OFF)
             run["plug"] = logic.OFF
         return actual, plug_data
 
@@ -1273,13 +1278,13 @@ class Default(WorkerEntrypoint):
                 if "plug" in run:
                     await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
                 run["plug"] = None  # marks Shelly as called, even if this call fails
-                plug_data = await self.shelly("/device/status", secrets)
+                plug_data = await self.shelly_status(secrets)
                 actual = logic.plug_state(plug_data, channel)
                 if actual is None:
                     return bot.CONTROL_FAILED_MESSAGE
                 if actual != target:
                     await asyncio.sleep(1.1)
-                    await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=target)
+                    await self.shelly_switch(secrets, channel, target)
                     log(f"admin control: switched plug {actual} -> {target}")
                     switched = True
                 run["plug"] = target
@@ -1328,7 +1333,7 @@ class Default(WorkerEntrypoint):
     async def poll_plug(self):
         """(on/off, watts, energy Wh) from Shelly; Nones when it doesn't answer."""
         try:
-            data = await self.shelly("/device/status", self.secrets())
+            data = await self.shelly_status(self.secrets())
         except Exception as exc:
             log(f"status: Shelly poll failed: {type(exc).__name__}")
             return None, None, None
@@ -1683,7 +1688,7 @@ class Default(WorkerEntrypoint):
         if "plug" in run:
             await asyncio.sleep(1.1)  # Shelly was already called this run (recover_after_error)
         run["plug"] = None  # marks Shelly as called, even if this call fails
-        plug_data = await self.shelly("/device/status", secrets)
+        plug_data = await self.shelly_status(secrets)
         actual = logic.plug_state(plug_data, channel)
         run["plug"] = actual
         if actual is None:
@@ -1699,7 +1704,7 @@ class Default(WorkerEntrypoint):
                 held, target = True, logic.OFF
                 log("admin held the boiler off while this run was deciding")
         if actual != target:
-            await self.shelly(SHELLY_CONTROL_PATH, secrets, channel=channel, turn=target)
+            await self.shelly_switch(secrets, channel, target)
             run["plug"] = target
             log(f"grid {voltage:.1f}V, relay={relay!r}{age_text}: switched plug {actual} -> {target}")
         else:
