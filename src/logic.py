@@ -326,15 +326,14 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
-def _channel_status(data, channel):
-    """(Gen2/3 switch:<channel> dict, Gen1 entries) from a Shelly cloud /device/status
-    response, or None when the plug is offline or the response failed."""
-    if not isinstance(data, dict) or not data.get("isok"):
+def _channel_status(device, channel):
+    """(Gen2/3 switch:<channel> dict, Gen1 entries) from a Shelly cloud v2
+    /v2/devices/api/get device entry, or None when the plug is offline or the entry is
+    missing. v2 documents online as 0/1; true is accepted too, so a switch to a
+    boolean can't make the plug look offline."""
+    if not isinstance(device, dict) or device.get("online") not in (1, True):
         return None
-    body = _dict(data.get("data"))
-    if body.get("online") is not True:
-        return None
-    status = _dict(body.get("device_status"))
+    status = _dict(device.get("status"))
 
     def gen1(name):
         items = status.get(name)
@@ -612,7 +611,7 @@ def blind_threshold_passed(blind_for, thresholds, forced=0):
 
 
 def plug_state(data, channel=0):
-    """ON/OFF from a Shelly cloud /device/status response; None if offline/unknown."""
+    """ON/OFF from a Shelly cloud v2 device entry; None if offline/unknown."""
     found = _channel_status(data, channel)
     if found is None:
         return None
@@ -626,7 +625,7 @@ def plug_state(data, channel=0):
 
 
 def plug_power(data, channel=0):
-    """Live power draw in watts from a Shelly cloud /device/status response, or None."""
+    """Live power draw in watts from a Shelly cloud v2 device entry, or None."""
     found = _channel_status(data, channel)
     if found is None:
         return None
@@ -640,7 +639,7 @@ def plug_power(data, channel=0):
 
 
 def plug_energy(data, channel=0):
-    """The plug's energy counter in Wh from a Shelly cloud /device/status response, or
+    """The plug's energy counter in Wh from a Shelly cloud v2 device entry, or
     None. Only differences matter (the heating time since a switch-on)."""
     found = _channel_status(data, channel)
     if found is None:

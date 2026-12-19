@@ -103,7 +103,7 @@ def shelly_status(output, power=None, energy=None):
         switch["apower"] = power
     if energy is not None:
         switch["aenergy"] = {"total": energy}
-    return {"isok": True, "data": {"online": True, "device_status": {"switch:0": switch}}}
+    return {"id": SECRETS["DEVICE_ID"], "gen": "G3", "online": 1, "status": {"switch:0": switch}}
 
 
 class EntryTestCase(unittest.IsolatedAsyncioTestCase):
@@ -170,7 +170,7 @@ class ManualOnTest(EntryTestCase):
 
     async def test_a_failed_switch_on_after_the_hold_is_reported_once(self):
         worker = await self.held_with_grid_then_on_while_blind()
-        offline = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        offline = mock.AsyncMock(return_value={"id": SECRETS["DEVICE_ID"], "online": 0})
         worker.shelly_status, state, outbox = offline, {}, []
         await worker.check(state, outbox, {})
         await worker.check(state, outbox, {})
@@ -1083,7 +1083,7 @@ class UnreadableStoreTest(EntryTestCase):
         worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON)
         state = {}
         good = worker.shelly_status
-        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        worker.shelly_status = mock.AsyncMock(return_value={"id": SECRETS["DEVICE_ID"], "online": 0})
         told = await self.step(worker, state, 0, 0.0, down=True)
         self.assertEqual(self.switched, [])
         self.assertTrue(any("не вдалося вимкнути бойлер" in m for m in told))
@@ -1181,7 +1181,7 @@ class UnreadableStoreTest(EntryTestCase):
         await self.step(worker, state, 0, 0.0, down=True)
         await self.step(worker, state, 10, 230.0, down=True)  # back, store still down
         good = worker.shelly_status
-        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        worker.shelly_status = mock.AsyncMock(return_value={"id": SECRETS["DEVICE_ID"], "online": 0})
         await self.step(worker, state, 20, 230.0, down=False)
         self.assertIsInstance(self.failed, logic.ApiError)
         self.assertIn("error", state)  # so the next run checks again
@@ -1810,7 +1810,7 @@ class BlindFailSafeTest(EntryTestCase):
     async def test_shelly_offline_or_failing_is_retried_quietly(self):
         worker, state = self.blind_worker(), {"blind_since": 0, "blind_notified": True}
         good = worker.shelly_status
-        worker.shelly_status = mock.AsyncMock(return_value={"isok": True, "data": {"online": False}})
+        worker.shelly_status = mock.AsyncMock(return_value={"id": SECRETS["DEVICE_ID"], "online": 0})
         self.assertEqual(await self.run_at(worker, state, 3600), [])
         worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         self.assertEqual(await self.run_at(worker, state, 3660), [])
@@ -2000,17 +2000,34 @@ class ShellyRequestTest(EntryTestCase):
             await self.switch(answer, 0, logic.ON)
         self.assertEqual(self.http.await_count, 1)
 
-    async def test_a_status_read_stays_on_v1_as_a_form(self):
-        status = shelly_status(True)
-        self.assertEqual(await self.read((200, status)), status)
+    async def test_a_status_read_goes_to_the_v2_api_as_json(self):
+        device = shelly_status(True)
+        self.assertEqual(await self.read((200, [device])), device)
         url, kwargs = self.sent()
-        self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/device/status")
-        self.assertNotIn("auth_key", url)
-        self.assertEqual(kwargs["headers"], {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/v2/devices/api/get")
+        self.assertNotIn("auth_key", url)  # the key stays out of URLs
+        self.assertEqual(kwargs["headers"], {"Content-Type": "application/json"})
+        self.assertEqual(
+            json.loads(kwargs["body"]),
+            {"ids": [SECRETS["DEVICE_ID"]], "select": ["status"], "auth_key": SECRETS["SHELLY_AUTH_KEY"]},
+        )
 
-    async def test_a_401_on_a_status_read_raises(self):
-        with self.assertRaisesRegex(logic.ApiError, r"/device/status failed \(HTTP 401\)"):
+    async def test_the_device_id_matches_whatever_its_case(self):
+        device = shelly_status(True) | {"id": SECRETS["DEVICE_ID"].upper()}
+        self.assertEqual(await self.read((200, [{"id": "other"}, device])), device)
+
+    async def test_a_failed_status_read_raises_with_shellys_error_code(self):
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 401, None"):
             await self.read((401, None))
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 404, DEVICE_NOT_FOUND"):
+            await self.read((404, {"error": "DEVICE_NOT_FOUND"}))
+
+    async def test_an_odd_or_empty_status_response_raises(self):
+        with self.assertRaisesRegex(logic.ApiError, r"HTTP 200"):
+            await self.read((200, {"isok": True}))  # a v1-shaped answer
+        for answer in ([], [None, {"id": "other"}]):
+            with self.assertRaisesRegex(logic.ApiError, "device not in the response"):
+                await self.read((200, answer))
 
 
 class DeyeLoginBackoffTest(EntryTestCase):

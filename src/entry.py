@@ -22,7 +22,7 @@ import asyncio
 import json
 import math
 import time
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlparse
 
 from js import AbortSignal, Object
 from pyodide.ffi import to_js
@@ -92,9 +92,9 @@ WEBHOOK_CHECK_SECONDS = 3600  # webhook mode: getWebhookInfo once an hour (on th
 COOLDOWN_KEY = "telegram:cooldown:{kind}"  # webhook: when status / the panel was last sent
 STATUS_COOLDOWN_SECONDS = 10  # each of them at most this often (on-demand Deye/Shelly reads)
 REQUEST_TIMEOUT_MS = 15000
-# Shelly cloud API paths. Status reads are v1; the switch command is v2, because Shelly
-# refuses the v1 /device/relay/control with HTTP 401 while v1 status reads still work.
-SHELLY_STATUS_PATH = "/device/status"
+# Shelly cloud API paths, both v2: Shelly refuses v1 /device/relay/control with HTTP 401
+# and marks v1 /device/status as deprecated.
+SHELLY_STATUS_PATH = "/v2/devices/api/get"
 SHELLY_SWITCH_PATH = "/v2/devices/api/set/switch"
 NOTIFY_TIMEOUT_MS = 10000
 
@@ -793,20 +793,27 @@ class Default(WorkerEntrypoint):
     # --- Shelly -----------------------------------------------------------
 
     async def shelly_status(self, secrets):
-        """Read the plug's status from Shelly cloud (v1, form body): the parsed response.
+        """Read the plug's state from Shelly cloud (v2, JSON body): the device's entry
+        from the response, {"id", "gen", "online": 0|1, "status": {...}}.
 
-        The read path: every switch decision starts here. auth_key goes in the body,
-        which keeps it out of URLs and request logs."""
-        form = {"id": secrets["DEVICE_ID"], "auth_key": secrets["SHELLY_AUTH_KEY"]}
+        The read path: every switch decision starts here. As with shelly_switch, auth_key
+        goes in the JSON body, not the query string the docs show, which keeps it out of
+        URLs and request logs."""
+        device_id = secrets["DEVICE_ID"]
+        body = json.dumps({"ids": [device_id], "select": ["status"], "auth_key": secrets["SHELLY_AUTH_KEY"]})
         status, data = await http_json(
             f"https://{secrets['SHELLY_HOST']}{SHELLY_STATUS_PATH}",
             method="POST",
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            body=urlencode(form),
+            headers={"Content-Type": "application/json"},
+            body=body,
         )
-        if status != 200 or not isinstance(data, dict) or not data.get("isok"):
-            raise logic.ApiError(f"Shelly {SHELLY_STATUS_PATH} failed (HTTP {status})")
-        return data
+        if status != 200 or not isinstance(data, list):
+            error = data.get("error") if isinstance(data, dict) else None
+            raise logic.ApiError(f"Shelly status read failed (HTTP {status}, {str(error)[:40]})")
+        for device in data:
+            if isinstance(device, dict) and str(device.get("id", "")).lower() == device_id.lower():
+                return device
+        raise logic.ApiError("Shelly status read: device not in the response")
 
     async def shelly_switch(self, secrets, channel, turn):
         """Switch the plug's channel to turn (ON/OFF) through Shelly cloud (v2, JSON
