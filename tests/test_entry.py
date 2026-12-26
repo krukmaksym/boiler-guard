@@ -113,7 +113,7 @@ class EntryTestCase(unittest.IsolatedAsyncioTestCase):
 
     def worker(self, state=None, prod_state=None, plug=logic.OFF, voltage=230.0):
         kv_data, plug_data = split_state(state)
-        env = types.SimpleNamespace(STATE=FakeKV(kv_data), SHELLY_CHANNEL="0", **SECRETS, **VOLTS)
+        env = types.SimpleNamespace(STATE=FakeKV(kv_data), **SECRETS, **VOLTS)
         env.PLUG = FakeNamespace(plug_data, kv=env.STATE)
         if prod_state is not None:
             env.PROD_PLUG = FakeNamespace(prod_state)
@@ -126,7 +126,7 @@ class EntryTestCase(unittest.IsolatedAsyncioTestCase):
         async def read(secrets):
             return shelly_status(self.plug == logic.ON, self.power, self.energy)
 
-        async def switch(secrets, channel, turn):
+        async def switch(secrets, turn):
             self.switched.append(turn)
             self.plug = turn
 
@@ -1677,7 +1677,7 @@ class ConfigCheckTest(EntryTestCase):
                 await worker.check({}, [], {})
 
     async def test_a_bad_number_names_its_variable(self):
-        for name in ("OFF_VOLTAGE", "SHELLY_CHANNEL", "BLIND_OFF_SECONDS", "MAX_DATA_AGE_SECONDS"):
+        for name in ("OFF_VOLTAGE", "BLIND_OFF_SECONDS", "MAX_DATA_AGE_SECONDS"):
             worker = self.worker()
             setattr(worker.env, name, "abc")
             worker.deye_latest = mock.AsyncMock(return_value={})
@@ -1923,7 +1923,7 @@ class ShellyPacingTest(EntryTestCase):
         worker = self.worker({entry.VERIFY_OFF_KEY: "1", entry.MODE_KEY: logic.OFF})
         worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         run = {}
-        await worker.enforce_hold(SECRETS, 0, run)
+        await worker.enforce_hold(SECRETS, run)
         self.assertIn("plug", run)  # so a status reply this run waits before calling again
 
 
@@ -1935,8 +1935,8 @@ class ShellyRequestTest(EntryTestCase):
         self.enterContext(mock.patch.object(entry, "http_json", self.http))
         return entry.Default(None, types.SimpleNamespace())
 
-    def switch(self, answer, channel, turn):
-        return self.worker(answer).shelly_switch(SECRETS, channel, turn)
+    def switch(self, answer, turn):
+        return self.worker(answer).shelly_switch(SECRETS, turn)
 
     def read(self, answer):
         return self.worker(answer).shelly_status(SECRETS)
@@ -1946,7 +1946,7 @@ class ShellyRequestTest(EntryTestCase):
         return url, kwargs
 
     async def test_a_switch_goes_to_the_v2_api_as_json(self):
-        self.assertIsNone(await self.switch((200, None), "0", logic.ON))  # v2 answers 200 with no body
+        self.assertIsNone(await self.switch((200, None), logic.ON))  # v2 answers 200 with no body
         url, kwargs = self.sent()
         self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/v2/devices/api/set/switch")
         self.assertNotIn("auth_key", url)  # the key stays out of URLs
@@ -1957,13 +1957,13 @@ class ShellyRequestTest(EntryTestCase):
         )
 
     async def test_switching_off_sends_on_false(self):
-        await self.switch((200, None), 0, logic.OFF)
+        await self.switch((200, None), logic.OFF)
         self.assertIs(json.loads(self.sent()[1]["body"])["on"], False)
 
     async def test_a_failed_switch_raises_with_shellys_error_code(self):
         answer = (400, {"error": "DEVICE_OFFLINE", "data": {"messages": ["offline"]}})
         with self.assertRaisesRegex(logic.ApiError, r"HTTP 400, DEVICE_OFFLINE"):
-            await self.switch(answer, 0, logic.ON)
+            await self.switch(answer, logic.ON)
         self.assertEqual(self.http.await_count, 1)
 
     async def test_a_status_read_goes_to_the_v2_api_as_json(self):

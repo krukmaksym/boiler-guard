@@ -82,7 +82,6 @@ MAX_DATA_AGE_SECONDS = "420"
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
 BLIND_OFF_SECONDS = "900"
-SHELLY_CHANNEL = "0"
 
 [observability]
 enabled = true
@@ -174,7 +173,6 @@ MAX_DATA_AGE_SECONDS = "420"
 # the grid went together with the data; it comes back once a reading is in range again
 # and the cooldown has passed (0 = never switch off for lack of data).
 BLIND_OFF_SECONDS = "900"
-SHELLY_CHANNEL = "0"
 
 [env.test.observability]
 enabled = true

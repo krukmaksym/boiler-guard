@@ -138,7 +138,6 @@ Defaults as shipped in `wrangler.toml`:
 | `VOLTAGE_COOLDOWN_SECONDS` | `300` | In-range time required before switching back on; `0` = no wait. |
 | `MAX_DATA_AGE_SECONDS` | `420` | Readings older than this are not trusted. |
 | `BLIND_OFF_SECONDS` | `900` | No trustworthy data this long → switch off; `0` = never. |
-| `SHELLY_CHANNEL` | `0` | Relay channel on the Shelly plug. |
 | `GRID_POWER_KEY` | `TotalGridPower` | Grid power for `/status` (house plus battery charging). |
 | `GRID_CURRENT_KEY` | `GridCurrentL1L2` | Grid current for `/status`; falls back to power over voltage. |
 | `BACKUP_LOAD_KEY` | `UPSLoadPower` | Load on the inverter's backup output. |
@@ -472,8 +471,10 @@ npx --no-install markdownlint-cli2
   Deye Cloud serves delayed data (4–5 minutes old on 2026-12-05) it takes
   longer, and readings up to `MAX_DATA_AGE_SECONDS` (7 minutes) old are still
   used.
-- It controls one plug. It does not manage the inverter, the battery or any
-  other load, and it is not a substitute for the inverter's own protection.
+- It controls one plug with a single relay (relay 0 is fixed in the code, so a
+  multi-relay Shelly needs a code change). It does not manage the inverter, the
+  battery or any other load, and it is not a substitute for the inverter's own
+  protection.
 
 ## Documentation
 

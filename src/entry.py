@@ -417,9 +417,6 @@ class Default(WorkerEntrypoint):
         boiler is switched off, in case the grid went with the data (0: never)."""
         return self.whole("BLIND_OFF_SECONDS", "900", " of seconds")
 
-    def channel(self):
-        return self.whole("SHELLY_CHANNEL", "0")
-
     # --- KV ---------------------------------------------------------------
 
     async def kv_get(self, key):
@@ -472,10 +469,10 @@ class Default(WorkerEntrypoint):
             log(f"timeline update failed: {type(exc).__name__}")
             return {}
 
-    async def track_boiler(self, state, data, channel, switched):
+    async def track_boiler(self, state, data, switched):
         """The plug is now in `state`: switched just now by the bot (switched) or found
         so. data: the Shelly status read before switching, for its energy counter."""
-        energy = logic.plug_energy(data, channel) if state == logic.ON else None
+        energy = logic.plug_energy(data) if state == logic.ON else None
         await self.track(boiler={"state": state, "certain": switched, "wh": energy})
 
     def battery_empty_percent(self):
@@ -771,9 +768,9 @@ class Default(WorkerEntrypoint):
                 return device
         raise logic.ApiError("Shelly status read: device not in the response")
 
-    async def shelly_switch(self, secrets, channel, turn):
-        """Switch the plug's channel to turn (ON/OFF) through Shelly cloud (v2, JSON
-        body). Raises logic.ApiError unless Shelly answers HTTP 200.
+    async def shelly_switch(self, secrets, turn):
+        """Switch the plug to turn (ON/OFF) through Shelly cloud (v2, JSON body).
+        Raises logic.ApiError unless Shelly answers HTTP 200.
 
         Shelly's v2 docs put auth_key in the query string, but v2 accepts it in the
         JSON body too, which keeps it out of URLs and request logs."""
@@ -781,7 +778,7 @@ class Default(WorkerEntrypoint):
             {
                 "id": secrets["DEVICE_ID"],
                 "auth_key": secrets["SHELLY_AUTH_KEY"],
-                "channel": int(channel),
+                "channel": logic.PLUG_RELAY,
                 "on": turn == logic.ON,
             }
         )
@@ -795,7 +792,7 @@ class Default(WorkerEntrypoint):
             error = data.get("error") if isinstance(data, dict) else None
             raise logic.ApiError(f"Shelly switch failed (HTTP {status}, {str(error)[:40]})")
 
-    async def read_plug(self, secrets, channel, run):
+    async def read_plug(self, secrets, run):
         """Poll Shelly: (actual, plug_data), actual None when offline/unknown. Waits
         first when Shelly was already called this run (~1 request/second), and sets
         run["plug"] so later calls this run wait too."""
@@ -803,24 +800,24 @@ class Default(WorkerEntrypoint):
             await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
         run["plug"] = None  # marks Shelly as called, even if this call fails
         plug_data = await self.shelly_status(secrets)
-        actual = logic.plug_state(plug_data, channel)
+        actual = logic.plug_state(plug_data)
         run["plug"] = actual
         return actual, plug_data
 
-    async def ensure_plug_off(self, secrets, channel, run):
+    async def ensure_plug_off(self, secrets, run):
         """Poll Shelly and switch the plug off if it is on: (actual, plug_data), where
         actual is the plug's state before any switch (None when offline/unknown) and
         plug_data the status read. Sets run["plug"] so a status reply this run waits
         before calling Shelly again. Switching off needs no saved state: it is always
         safe. A Shelly failure raises; the caller logs it and retries next run."""
-        actual, plug_data = await self.read_plug(secrets, channel, run)
+        actual, plug_data = await self.read_plug(secrets, run)
         if actual == logic.ON:
             await asyncio.sleep(1.1)  # Shelly cloud allows ~1 request/second
-            await self.shelly_switch(secrets, channel, logic.OFF)
+            await self.shelly_switch(secrets, logic.OFF)
             run["plug"] = logic.OFF
         return actual, plug_data
 
-    async def precautionary_off(self, secrets, channel, run):
+    async def precautionary_off(self, secrets, run):
         """Switch the boiler off while the saved state is unreadable. Off is always safe,
         so this never waits for the store; the saved state is fixed by the first run that
         can read it again (see recover_after_error). A Shelly failure is only logged and
@@ -828,14 +825,14 @@ class Default(WorkerEntrypoint):
         Returns the plug's state before the switch (ON/OFF), or None when it couldn't be
         confirmed off."""
         try:
-            actual, plug_data = await self.ensure_plug_off(secrets, channel, run)
+            actual, plug_data = await self.ensure_plug_off(secrets, run)
         except Exception as exc:
             log(f"precautionary off failed: {type(exc).__name__}; will retry next run")
             return None
         if actual is None:
             log("precautionary off: Shelly plug offline/unknown; will retry next run")
             return None
-        await self.track_boiler(logic.OFF, plug_data, channel, switched=actual == logic.ON)
+        await self.track_boiler(logic.OFF, plug_data, switched=actual == logic.ON)
         return actual
 
     # --- notifications ------------------------------------------------------
@@ -1228,7 +1225,6 @@ class Default(WorkerEntrypoint):
             return bot.PROD_HOLD_MESSAGE
         try:
             secrets = self.secrets()
-            channel = self.channel()
             if action == logic.ON:
                 await self.ensure_reading(run)  # "on" needs to know whether grid is present
         except (ConfigError, logic.ApiError, ValueError) as exc:
@@ -1242,16 +1238,16 @@ class Default(WorkerEntrypoint):
                     await asyncio.sleep(1.1)  # Shelly was already called this run (~1 request/second)
                 run["plug"] = None  # marks Shelly as called, even if this call fails
                 plug_data = await self.shelly_status(secrets)
-                actual = logic.plug_state(plug_data, channel)
+                actual = logic.plug_state(plug_data)
                 if actual is None:
                     return bot.CONTROL_FAILED_MESSAGE
                 if actual != target:
                     await asyncio.sleep(1.1)
-                    await self.shelly_switch(secrets, channel, target)
+                    await self.shelly_switch(secrets, target)
                     log(f"admin control: switched plug {actual} -> {target}")
                     switched = True
                 run["plug"] = target
-                await self.track_boiler(target, plug_data, channel, switched=switched)
+                await self.track_boiler(target, plug_data, switched=switched)
             except Exception as exc:
                 log(f"admin control: Shelly failed: {type(exc).__name__}")
                 return bot.CONTROL_FAILED_MESSAGE
@@ -1300,11 +1296,10 @@ class Default(WorkerEntrypoint):
         except Exception as exc:
             log(f"status: Shelly poll failed: {type(exc).__name__}")
             return None, None, None
-        channel = self.channel()
         return (
-            logic.plug_state(data, channel),
-            logic.plug_power(data, channel),
-            logic.plug_energy(data, channel),
+            logic.plug_state(data),
+            logic.plug_power(data),
+            logic.plug_energy(data),
         )
 
     async def durations(self, run, plug, power, energy):
@@ -1351,7 +1346,7 @@ class Default(WorkerEntrypoint):
 
     # --- main loop ----------------------------------------------------------
 
-    async def enforce_hold(self, secrets, channel, run):
+    async def enforce_hold(self, secrets, run):
         """Within VERIFY_OFF_SECONDS of a manual ⛔, make sure the plug really is off.
         Costs one KV read on ordinary runs; Shelly is polled only inside the window.
         The test Worker also enforces production's hold once after saving "on" (it may
@@ -1364,7 +1359,7 @@ class Default(WorkerEntrypoint):
         if not (verifying or prod_race):
             return
         try:
-            actual, _ = await self.ensure_plug_off(secrets, channel, run)
+            actual, _ = await self.ensure_plug_off(secrets, run)
             if actual == logic.ON:
                 log("re-applied the admin's manual off: the plug was on while held off")
                 await self.track(boiler={"state": logic.OFF, "certain": True})
@@ -1373,7 +1368,7 @@ class Default(WorkerEntrypoint):
         except Exception as exc:  # retried on the next run while the window lasts
             log(f"manual-off check failed: {type(exc).__name__}")
 
-    async def recover_after_error(self, state, secrets, channel, run, saved, previous):
+    async def recover_after_error(self, state, secrets, run, saved, previous):
         """Called with the saved state on every run; acts only when the previous run
         failed ("error" in the notify state, cleared only by a run that succeeds), since
         this run may be the first to read the store since a switch-off it couldn't save.
@@ -1397,13 +1392,13 @@ class Default(WorkerEntrypoint):
             # The admin's ✅ after that episode ended it: a plug off now is by hand.
             state.pop("off_since", None)
             return saved, previous
-        actual, plug_data = await self.read_plug(secrets, channel, run)
+        actual, plug_data = await self.read_plug(secrets, run)
         if actual is None:
             raise logic.ApiError("Shelly plug offline/unknown; checked again next run")
         if actual == logic.OFF:
             log("after a failed run: saved on, but the plug is off; saving the cooldown switch-off")
             # The failed run may not have reached the timeline either (the same object).
-            await self.track_boiler(logic.OFF, plug_data, channel, switched=False)
+            await self.track_boiler(logic.OFF, plug_data, switched=False)
             await self.state_put(DESIRED_KEY, COOLDOWN_OFF)
             await self.clear_on_pending()  # a wait left over from before would count too soon
             saved, previous = COOLDOWN_OFF, logic.OFF
@@ -1411,7 +1406,6 @@ class Default(WorkerEntrypoint):
 
     async def check(self, state, outbox, run):
         secrets = self.secrets()
-        channel = self.channel()
         thresholds = self.thresholds()
         cooldown = self.cooldown_seconds()
         blind_off = self.blind_off_seconds()
@@ -1454,11 +1448,11 @@ class Default(WorkerEntrypoint):
                     readable = None  # still down: the fail-safe or the hold check fails below
                 if readable is not None:
                     try:
-                        await self.recover_after_error(state, secrets, channel, run, *readable)
+                        await self.recover_after_error(state, secrets, run, *readable)
                     except Exception as exc:
                         failed = exc  # raised below: the fail-safe must not wait for it
-            if not (due and await self.blind_switch_off(secrets, channel, state, outbox, run, blind_for)):
-                await self.enforce_hold(secrets, channel, run)  # switching off is always safe
+            if not (due and await self.blind_switch_off(secrets, state, outbox, run, blind_for)):
+                await self.enforce_hold(secrets, run)  # switching off is always safe
             if failed is not None:
                 raise failed  # "error" stays, so the next run checks again
             return
@@ -1483,7 +1477,7 @@ class Default(WorkerEntrypoint):
 
         try:
             saved, previous = await self.saved_desired()
-            saved, previous = await self.recover_after_error(state, secrets, channel, run, saved, previous)
+            saved, previous = await self.recover_after_error(state, secrets, run, saved, previous)
         except Exception as exc:
             # Switching off must never depend on the saved state: it is always safe.
             # This covers an unreadable store and a recovery that couldn't finish (the
@@ -1506,7 +1500,7 @@ class Default(WorkerEntrypoint):
             state.pop("seen_back", None)
             log(f"saved state unavailable ({type(exc).__name__}); switching the boiler off as a precaution")
             run["desired"] = desired
-            actual = await self.precautionary_off(secrets, channel, run)
+            actual = await self.precautionary_off(secrets, run)
             if actual is None:
                 outbox.append(notify.on_switch_failed(state, logic.OFF))
             elif actual == logic.OFF and "off_since" in state:
@@ -1629,7 +1623,7 @@ class Default(WorkerEntrypoint):
                 counted = tracked.counted - pending.counted
                 log(f"{gap:.0f}s between uploads; {counted:.0f}s of it counts")
             log(f"grid {voltage:.1f}V{age_text} back in range; switching on after {cooldown}s of it")
-            await self.enforce_hold(secrets, channel, run)
+            await self.enforce_hold(secrets, run)
             return
         if desired == logic.OFF and saved == COOLDOWN_OFF:  # the wait was cleared above (unseen_dip)
             outbox.append(self.still_off_alert(state, voltage, relay_state, thresholds, cooldown, seen_back))
@@ -1637,7 +1631,7 @@ class Default(WorkerEntrypoint):
             await self.state_put(DESIRED_KEY, COOLDOWN_OFF)  # switched off before the cooldown existed
         if step.action == logic.KEEP:
             log(f"grid {voltage:.1f}V, relay={relay!r}, desired={desired}{age_text}; no change")
-            await self.enforce_hold(secrets, channel, run)
+            await self.enforce_hold(secrets, run)
             return
 
         # Desired state changed, or the hold that kept the plug off has ended.
@@ -1648,7 +1642,7 @@ class Default(WorkerEntrypoint):
             await asyncio.sleep(1.1)  # Shelly was already called this run (recover_after_error)
         run["plug"] = None  # marks Shelly as called, even if this call fails
         plug_data = await self.shelly_status(secrets)
-        actual = logic.plug_state(plug_data, channel)
+        actual = logic.plug_state(plug_data)
         run["plug"] = actual
         if actual is None:
             log("Shelly plug offline/unknown; will retry next run")
@@ -1663,12 +1657,12 @@ class Default(WorkerEntrypoint):
                 held, target = True, logic.OFF
                 log("admin held the boiler off while this run was deciding")
         if actual != target:
-            await self.shelly_switch(secrets, channel, target)
+            await self.shelly_switch(secrets, target)
             run["plug"] = target
             log(f"grid {voltage:.1f}V, relay={relay!r}{age_text}: switched plug {actual} -> {target}")
         else:
             log(f"grid {voltage:.1f}V: plug already {actual}" + (" (held off by admin)" if held else ""))
-        await self.track_boiler(target, plug_data, channel, switched=actual != target)
+        await self.track_boiler(target, plug_data, switched=actual != target)
 
         if held:
             await self.state_put(DESIRED_KEY, HELD_ON)
@@ -1749,7 +1743,7 @@ class Default(WorkerEntrypoint):
             **more,
         )
 
-    async def blind_switch_off(self, secrets, channel, state, outbox, run, blind_for):
+    async def blind_switch_off(self, secrets, state, outbox, run, blind_for):
         """Fail-safe: Deye has given no trustworthy reading for BLIND_OFF_SECONDS, so the
         grid may be gone without the guard seeing it. Switch the boiler off and save it
         as an ordinary switch-off, so it comes back by the usual path: a reading in
@@ -1766,7 +1760,7 @@ class Default(WorkerEntrypoint):
             # always safe. The state_put/clear_on_pending below would fail too, so the
             # first run that reads the store fixes it (see recover_after_error).
             log(f"fail-safe off: plug state unreadable ({type(exc).__name__})")
-            actual = await self.precautionary_off(secrets, channel, run)
+            actual = await self.precautionary_off(secrets, run)
             if actual == logic.ON or (actual is not None and "off_since" not in state):
                 # The usual fail-safe notice: after a real switch, or when no off
                 # episode was told yet (a boiler already off for an outage keeps it).
@@ -1776,7 +1770,7 @@ class Default(WorkerEntrypoint):
         if saved != logic.ON:
             return False
         try:
-            actual, plug_data = await self.ensure_plug_off(secrets, channel, run)
+            actual, plug_data = await self.ensure_plug_off(secrets, run)
             if actual is None:
                 log("fail-safe off: Shelly plug offline/unknown; will retry next run")
                 return True
@@ -1788,7 +1782,7 @@ class Default(WorkerEntrypoint):
             f"no trustworthy reading for {blind_for:.0f}s: "
             + ("switched plug on -> off" if switched else "plug already off")
         )
-        await self.track_boiler(logic.OFF, plug_data, channel, switched=switched)
+        await self.track_boiler(logic.OFF, plug_data, switched=switched)
         await self.state_put(DESIRED_KEY, COOLDOWN_OFF)
         await self.clear_on_pending()
         if switched or "off_since" not in state:  # an off episode already told keeps its words
