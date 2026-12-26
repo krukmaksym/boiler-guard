@@ -17,7 +17,7 @@ flowchart LR
         notify["notify.py<br/>alert texts, dedup"]
         bot["bot.py<br/>/status, /boiler, /help"]
         webhook["webhook.py<br/>request checks"]
-        DO[("PlugState Durable Object<br/>desired state, admin hold,<br/>cooldown wait, last ✅ time")]
+        DO[("PlugState Durable Object<br/>desired state, admin hold,<br/>cooldown wait, last ✅ time,<br/>/status durations, no-data mark")]
         KV[("STATE KV<br/>Deye token, alert state,<br/>Telegram offset")]
     end
 
@@ -32,6 +32,6 @@ flowchart LR
     entry <--> KV
 
     entry -->|grid voltage, relay, battery| Deye[("Deye Cloud")]
-    entry -->|status v1, switch v2| Shelly[("Shelly Cloud")]
+    entry -->|v2 API: status, switch| Shelly[("Shelly Cloud")]
     entry -->|alerts, replies, getUpdates| Telegram[("Telegram Bot API")]
 ```

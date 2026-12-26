@@ -26,6 +26,8 @@ report grid changes, protection state and failures. Part of
   when it is (after `BLIND_OFF_SECONDS`); and on recovery with how long the gap
   lasted. Every such run also logs the exact cause, e.g.
   `no trustworthy grid reading (last upload 4 min ago)`;
+- Deye data is back after a `/status` or `/boiler` reply said there was none, even
+  if the gap was too short for the 5-minute alert;
 - the plug can't be switched because Shelly is unreachable;
 - a run fails with an error (repeated at most hourly), and when it works again;
 - Telegram updates can't reach the Worker, so the bot can't answer commands or
@@ -80,7 +82,10 @@ in [webhook mode](#instant-replies-telegram-webhook-optional)) with:
   grid likewise how long until `BATTERY_EMPTY_PERCENT` (default 10, a whole
   percent: the inverter's "Shutdown" charge; on grid Deye stops at its higher
   "Low Batt", so no estimate is shown there);
-- whether protection is active;
+- whether protection is active. If only this reply's own Deye read failed while the
+  every-minute check still gets data, the reply says so and protection is shown as
+  working; it is shown as down when that check has no data either, when its runs
+  are failing, or when its state can't be read;
 - when grid is present but its voltage is out of range, or the inverter has
   disconnected itself from the grid, that it is so;
 - during the voltage cooldown, roughly when the boiler will switch back on;
@@ -143,10 +148,11 @@ reply only when someone asks.
 - **⛔ Вимкнути**: switches the boiler off and *holds* it off. Even when grid
   returns it stays off (the grid message says so) until the admin presses
   Увімкнути.
-- **🔌 Увімкнути**: returns to automatic control. With grid present the boiler is
-  switched on right away. On battery, or without fresh Deye data, it is
-  **never** switched on from the bot; it comes on by itself on the next run with
-  fresh data showing grid.
+- **🔌 Увімкнути**: returns to automatic control. With grid present and its voltage in
+  range the boiler is switched on right away, skipping any cooldown. On battery,
+  with the voltage out of range, or without fresh Deye data, it is **never**
+  switched on from the bot; it comes on by itself once the grid is back in range
+  and any cooldown has passed.
 
 Each press is applied on the next run (within a minute; right away in webhook
 mode) and confirmed in the chat.
