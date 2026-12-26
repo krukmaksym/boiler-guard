@@ -36,10 +36,8 @@ def deye(voltage="223.20", collected=NOW - 60, state=1, sn=SN):
 
 
 def shelly(output=True, online=True):
-    return {
-        "isok": True,
-        "data": {"online": online, "device_status": {"switch:0": {"id": 0, "output": output}}},
-    }
+    switch = {"id": 0, "output": output}
+    return {"id": "abc", "gen": "G3", "online": int(online), "status": {"switch:0": switch}}
 
 
 class GridVoltageTest(unittest.TestCase):
@@ -130,12 +128,9 @@ class OddDeyeResponseTest(unittest.TestCase):
 
 class TimelineTest(unittest.TestCase):
     def test_plug_energy(self):
-        gen2 = {
-            "isok": True,
-            "data": {"online": True, "device_status": {"switch:0": {"aenergy": {"total": 12.5}}}},
-        }
+        gen2 = {"online": 1, "status": {"switch:0": {"aenergy": {"total": 12.5}}}}
         self.assertEqual(logic.plug_energy(gen2), 12.5)
-        gen1 = {"isok": True, "data": {"online": True, "device_status": {"meters": [{"total": 600}]}}}
+        gen1 = {"online": 1, "status": {"meters": [{"total": 600}]}}
         self.assertEqual(logic.plug_energy(gen1), 10.0)  # watt-minutes
         self.assertIsNone(logic.plug_energy(shelly()))
         self.assertIsNone(logic.plug_energy(None))
@@ -452,19 +447,19 @@ class PlanTest(unittest.TestCase):
 class PlugPowerTest(unittest.TestCase):
     def test_gen3_apower(self):
         data = shelly(True)
-        data["data"]["device_status"]["switch:0"]["apower"] = 1712.4
+        data["status"]["switch:0"]["apower"] = 1712.4
         self.assertEqual(logic.plug_power(data), 1712.4)
 
     def test_gen1_meters(self):
-        data = {"isok": True, "data": {"online": True, "device_status": {"meters": [{"power": 5}]}}}
+        data = {"online": 1, "status": {"meters": [{"power": 5}]}}
         self.assertEqual(logic.plug_power(data), 5.0)
 
     def test_unknown(self):
         self.assertIsNone(logic.plug_power(shelly(True)))  # no apower field
         self.assertIsNone(logic.plug_power(shelly(online=False)))
-        self.assertIsNone(logic.plug_power({"isok": False}))
+        self.assertIsNone(logic.plug_power([]))
         data = shelly(True)
-        data["data"]["device_status"]["switch:0"]["apower"] = "lots"
+        data["status"]["switch:0"]["apower"] = "lots"
         self.assertIsNone(logic.plug_power(data))
 
 
@@ -485,25 +480,31 @@ class PlugStateTest(unittest.TestCase):
         self.assertEqual(logic.plug_state(shelly(True)), logic.ON)
         self.assertEqual(logic.plug_state(shelly(False)), logic.OFF)
 
+    def test_online_true_is_accepted_too(self):
+        data = shelly(True) | {"online": True}
+        self.assertEqual(logic.plug_state(data), logic.ON)
+
     def test_gen1_relays(self):
-        data = {"isok": True, "data": {"online": True, "device_status": {"relays": [{"ison": False}]}}}
+        data = {"online": 1, "status": {"relays": [{"ison": False}]}}
         self.assertEqual(logic.plug_state(data), logic.OFF)
 
     def test_unknown(self):
         self.assertIsNone(logic.plug_state(shelly(online=False)))
-        self.assertIsNone(logic.plug_state({"isok": False}))
+        self.assertIsNone(logic.plug_state([]))
         broken = copy.deepcopy(shelly())
-        del broken["data"]["device_status"]["switch:0"]["output"]
+        del broken["status"]["switch:0"]["output"]
         self.assertIsNone(logic.plug_state(broken))
 
 
 class OddShellyResponseTest(unittest.TestCase):
     def test_odd_shapes_are_unknown_not_a_crash(self):
         bodies = [
-            {"isok": True, "data": ["x"]},
-            {"isok": True, "data": {"online": True, "device_status": "x"}},
-            {"isok": True, "data": {"online": True, "device_status": {"relays": [None], "meters": [7]}}},
-            {"isok": True, "data": {"online": True, "device_status": {"switch:0": "on"}}},
+            {"online": 1, "status": ["x"]},
+            {"online": 1, "status": "x"},
+            {"online": 1, "status": {"relays": [None], "meters": [7]}},
+            {"online": 1, "status": {"switch:0": "on"}},
+            {"online": "1", "status": {"switch:0": {"output": True}}},  # online must be 1 or true
+            {"isok": True, "data": {"online": True, "device_status": {"switch:0": {"output": True}}}},  # v1
         ]
         for data in bodies:
             self.assertIsNone(logic.plug_state(data))
@@ -511,7 +512,7 @@ class OddShellyResponseTest(unittest.TestCase):
 
     def test_non_finite_power_is_unknown(self):
         data = shelly(True)
-        data["data"]["device_status"]["switch:0"]["apower"] = float("nan")
+        data["status"]["switch:0"]["apower"] = float("nan")
         self.assertIsNone(logic.plug_power(data))
 
 

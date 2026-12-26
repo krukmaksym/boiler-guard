@@ -20,7 +20,7 @@ flowchart TD
     clear -->|yes| precaution["Switch off as a precaution; tell the family once"]
     clear -->|no| storeRetry[Alert; switch nothing, retry next run]
     store -->|yes| failed{"Previous run failed, saved on, outage announced, no ✅ since?"}
-    failed -->|yes| ask["Shelly /device/status: is the plug still on?"]
+    failed -->|yes| ask["Shelly /v2/devices/api/get: is the plug still on?"]
     ask -->|"on: keep on"| plan
     ask -->|"off: save off:cooldown"| cooldown[The boiler waits out the cooldown]
     ask -->|"offline / ✅ record unreadable"| clear
@@ -29,7 +29,7 @@ flowchart TD
     plan["plan(saved state, desired, admin hold, cooldown)"]
     plan -->|WAIT| wait["Count cooldown (a dip restarts it); tell family grid is back"]
     plan -->|KEEP| keep[No change]
-    plan -->|APPLY| status[Shelly /device/status]
+    plan -->|APPLY| status[Shelly /v2/devices/api/get]
 
     status --> online{Plug online?}
     online -->|no| retry[Alert; save nothing, retry next run]
