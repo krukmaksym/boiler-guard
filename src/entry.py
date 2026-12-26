@@ -152,14 +152,13 @@ PLUG_KEYS = frozenset(
     {DESIRED_KEY, MODE_KEY, VERIFY_OFF_KEY, ON_PENDING_KEY, ON_SUSPECT_KEY, OFF_CLOSED_KEY, DATA_WATCH_KEY}
 )
 PLUG_OBJECT_NAME = "plug"  # one object per Worker: there is one plug
-MIGRATED_KEY = "migrated_from_kv"  # set once the KV values were copied over
 EXPIRES_SUFFIX = "|expires"  # epoch seconds after which a value counts as gone
 # Read back after every write: a Durable Object read right after a write must see it,
 # so a mismatch means the store is broken. Without this a store that loses values
 # would fail silently: no cooldown, no outage alerts, and the admin's ⛔ ignored.
 READ_BACK_KEYS = frozenset({DESIRED_KEY, MODE_KEY})
 # For /status durations: since when the grid, the battery and the boiler have been in
-# their current state (logic.track). Display only, so it's not mirrored to KV.
+# their current state (logic.track). Display only.
 TIMELINE_KEY = "state:timeline"
 TRACK_EXACT_GAP_SECONDS = 600  # a change seen after a longer gap in Deye data has no duration
 BOILER_WATTS = "1800"  # heating power at 230 V (rated), when Shelly isn't reporting it right now
@@ -168,40 +167,20 @@ BATTERY_EMPTY_PERCENT = "10"  # the inverter's "Shutdown" charge, when BATTERY_E
 
 class PlugState(DurableObject):
     """The plug state as a tiny store: get_value, put_value (with an optional expiry,
-    like KV's TTL) and delete_value, for the PLUG_KEYS only. Its first call copies the
-    values that KV held before this existed (KV keeps them, so a rollback still works)."""
+    like KV's TTL) and delete_value, for the PLUG_KEYS only."""
 
     def __init__(self, ctx, env):
         self.ctx = ctx
         self.env = env
-        self.migrated = False  # cached once storage says so
 
     @staticmethod
     def _check(key):
         if key not in PLUG_KEYS:
             raise ValueError(f"not a plug state key: {key!r}")
 
-    async def _ready(self):
-        if self.migrated:
-            return
-        storage = self.ctx.storage
-        if await storage.get(MIGRATED_KEY):
-            self.migrated = True
-            return
-        kv = getattr(self.env, "STATE", None)
-        for key in sorted(PLUG_KEYS):
-            value = await kv.get(key) if kv is not None else None
-            if isinstance(value, str) and value and not await storage.get(key):
-                await storage.put(key, value)
-                if key == VERIFY_OFF_KEY:  # KV's TTL doesn't copy over: restart the window
-                    await storage.put(key + EXPIRES_SUFFIX, time.time() + VERIFY_OFF_SECONDS)
-        await storage.put(MIGRATED_KEY, "1")
-        self.migrated = True
-
     async def get_value(self, key):
         """The value, or "" when it is missing or expired."""
         self._check(key)
-        await self._ready()
         storage = self.ctx.storage
         expires = await storage.get(key + EXPIRES_SUFFIX)
         if isinstance(expires, (int, float)) and time.time() >= expires:
@@ -212,7 +191,6 @@ class PlugState(DurableObject):
 
     async def put_value(self, key, value, ttl=0):
         self._check(key)
-        await self._ready()
         storage = self.ctx.storage
         await storage.put(key, str(value))
         if ttl:
@@ -233,7 +211,6 @@ class PlugState(DurableObject):
         """Deletes the value and returns it, "" when there was none (so callers can skip
         work, or read and clear a value in one call)."""
         self._check(key)
-        await self._ready()
         storage = self.ctx.storage
         value = await storage.get(key)
         existed = bool(value)
@@ -476,7 +453,6 @@ class Default(WorkerEntrypoint):
     async def state_put(self, key, value, ttl=None):
         """Raises logic.ApiError when a READ_BACK_KEYS value doesn't read back."""
         await self.plug().put_value(key, value, int(ttl or 0))
-        await self.mirror_to_kv(key, value, ttl)
         if key in READ_BACK_KEYS:
             saved = await self.state_get(key)
             if saved != str(value):
@@ -485,25 +461,7 @@ class Default(WorkerEntrypoint):
 
     async def state_delete(self, key):
         """Deletes a plug key; True when it was set."""
-        existed = bool(await self.plug().delete_value(key))
-        if existed:
-            await self.mirror_to_kv(key, None)
-        return existed
-
-    async def mirror_to_kv(self, key, value, ttl=None):
-        """Also write the change to KV, which is never read for these keys any more, so
-        that rolling back to a version that reads KV starts from the current state.
-        Best effort: the Durable Object is what counts. Changes are rare (no KV write
-        on an ordinary run).
-        TODO(after 2026-11-20): remove this, and the old plug keys from KV, once the
-        Durable Object version has run two weeks without a rollback."""
-        try:
-            if value is None:
-                await self.env.STATE.delete(key)
-            else:
-                await self.kv_put(key, value, ttl)
-        except Exception as exc:
-            log(f"KV mirror of {key} failed: {type(exc).__name__}")
+        return bool(await self.plug().delete_value(key))
 
     async def track(self, **updates):
         """Record observations for the /status durations and return the timeline;
@@ -590,9 +548,7 @@ class Default(WorkerEntrypoint):
         return pending._replace(suspect=suspect, suspect_at=suspect_at)
 
     async def save_suspect(self, tracked):
-        """Store the held jump, or clear it (see pending_state). The Durable Object
-        alone: no older version reads this key, so mirroring it to KV would only cost a
-        KV write per held jump."""
+        """Store the held jump, or clear it (see pending_state)."""
         if tracked.suspect:
             value = f"{float(tracked.suspect)}|{float(tracked.suspect_at)}"
             await self.plug().put_value(ON_SUSPECT_KEY, value, 0)
@@ -1629,13 +1585,9 @@ class Default(WorkerEntrypoint):
                 )
                 if pending is None or tracked[:5] != pending[:5] or dropped:
                     value = "|".join(str(float(part)) for part in tracked[:5])
-                    if pending is not None and tracked.first == pending.first and not dropped:
-                        # only the count moved on: the Durable Object alone, no KV write each minute
-                        await self.plug().put_value(ON_PENDING_KEY, value, 0)
-                    else:
-                        # Also rewrites a six-field wait from an earlier build as five,
-                        # so a dropped glitch can't be read back from its old sixth field.
-                        await self.state_put(ON_PENDING_KEY, value)
+                    # Also rewrites a six-field wait from an earlier build as five,
+                    # so a dropped glitch can't be read back from its old sixth field.
+                    await self.state_put(ON_PENDING_KEY, value)
                 if tracked.suspect:
                     if pending is None or (tracked.suspect, tracked.suspect_at) != (
                         pending.suspect,

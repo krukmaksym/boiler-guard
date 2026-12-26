@@ -212,13 +212,7 @@ python3 -I scripts/deye_keys.py .prod.vars relay   # filter is optional
   flags and the switch-on cooldown), the `/status` durations and the mark that a
   reply said there was no Deye data live in the `PlugState` Durable Object
   (binding `PLUG`), which is strongly consistent: KV can serve a value up to
-  ~60 s old elsewhere, which could end the cooldown early or miss a hold. Its
-  first call copies the plug state from KV once, and changes to the desired state,
-  the admin's flags and the cooldown's start and end are still mirrored to KV
-  (never read for these keys), so rolling back to an older version starts from the
-  current state. The rest is kept in the object alone: the cooldown's
-  minute-by-minute count, an upload time held as suspect, when an admin's ✅ last
-  ended a cooldown, the durations and the no-data mark. Each
+  ~60 s old elsewhere, which could end the cooldown early or miss a hold. Each
   write of the desired state or the admin's hold is read back: if the store
   loses values, the run fails with the usual error alert (and a ⛔ press says
   the hold wasn't saved) instead of the cooldown and the hold silently not
@@ -403,7 +397,9 @@ scripts/test-env.sh down              # remove the webhook and delete the Worker
 - Roll back with `npx --no-install wrangler versions list` and
   `npx --no-install wrangler rollback <version-id>`. The `PlugState` Durable
   Object keeps the desired state, the admin hold and the cooldown, so an older
-  version starts from where the guard is now.
+  version starts from where the guard is now. Cloudflare refuses a rollback past
+  a Durable Object class change, so versions from before `PlugState` (2026-11-05)
+  can't be restored this way.
 - Remove production with `npx --no-install wrangler delete` and
   `npx --no-install wrangler kv namespace delete --namespace-id <id>`; remove
   the test environment with `scripts/test-env.sh down`. Once production is gone
