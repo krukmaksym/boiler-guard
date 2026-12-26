@@ -326,8 +326,11 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
-def _channel_status(device, channel):
-    """(Gen2/3 switch:<channel> dict, Gen1 entries) from a Shelly cloud v2
+PLUG_RELAY = 0  # the plug's only relay, not the inverter's grid relay (RELAY_STATES)
+
+
+def _relay_status(device):
+    """(Gen2/3 switch:0 dict, Gen1 entries) from a Shelly cloud v2
     /v2/devices/api/get device entry, or None when the plug is offline or the entry is
     missing. v2 documents online as 0/1; true is accepted too, so a switch to a
     boolean can't make the plug look offline."""
@@ -337,9 +340,9 @@ def _channel_status(device, channel):
 
     def gen1(name):
         items = status.get(name)
-        return _dict(items[channel]) if isinstance(items, list) and len(items) > channel else {}
+        return _dict(items[PLUG_RELAY]) if isinstance(items, list) and len(items) > PLUG_RELAY else {}
 
-    return _dict(status.get(f"switch:{channel}")), gen1("relays"), gen1("meters")
+    return _dict(status.get(f"switch:{PLUG_RELAY}")), gen1("relays"), gen1("meters")
 
 
 # Below this the grid is gone; at or above it the grid is present (maybe out of range).
@@ -610,9 +613,9 @@ def blind_threshold_passed(blind_for, thresholds, forced=0):
     return max([forced] + [t for t in thresholds if t and blind_for >= t])
 
 
-def plug_state(data, channel=0):
+def plug_state(data):
     """ON/OFF from a Shelly cloud v2 device entry; None if offline/unknown."""
-    found = _channel_status(data, channel)
+    found = _relay_status(data)
     if found is None:
         return None
     switch, relay, _ = found
@@ -624,9 +627,9 @@ def plug_state(data, channel=0):
     return ON if output else OFF
 
 
-def plug_power(data, channel=0):
+def plug_power(data):
     """Live power draw in watts from a Shelly cloud v2 device entry, or None."""
-    found = _channel_status(data, channel)
+    found = _relay_status(data)
     if found is None:
         return None
     switch, _, meter = found
@@ -638,10 +641,10 @@ def plug_power(data, channel=0):
     return float(power)
 
 
-def plug_energy(data, channel=0):
+def plug_energy(data):
     """The plug's energy counter in Wh from a Shelly cloud v2 device entry, or
     None. Only differences matter (the heating time since a switch-on)."""
-    found = _channel_status(data, channel)
+    found = _relay_status(data)
     if found is None:
         return None
     switch, _, meter = found

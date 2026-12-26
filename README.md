@@ -138,7 +138,6 @@ Defaults as shipped in `wrangler.toml`:
 | `VOLTAGE_COOLDOWN_SECONDS` | `300` | In-range time required before switching back on; `0` = no wait. |
 | `MAX_DATA_AGE_SECONDS` | `420` | Readings older than this are not trusted. |
 | `BLIND_OFF_SECONDS` | `900` | No trustworthy data this long → switch off; `0` = never. |
-| `SHELLY_CHANNEL` | `0` | Relay channel on the Shelly plug. |
 | `GRID_POWER_KEY` | `TotalGridPower` | Grid power for `/status` (house plus battery charging). |
 | `GRID_CURRENT_KEY` | `GridCurrentL1L2` | Grid current for `/status`; falls back to power over voltage. |
 | `BACKUP_LOAD_KEY` | `UPSLoadPower` | Load on the inverter's backup output. |
@@ -209,13 +208,10 @@ python3 -I scripts/deye_keys.py .prod.vars relay   # filter is optional
   `tests/test_logic.py` as `DEYE_WRITE_ENDPOINTS`.
 - Credentials are **Worker Secrets** (encrypted, write-only, scoped to this
   Worker). The plug state (the `on`/`off` desired state, the admin's manual-off
-  flags and the switch-on cooldown) lives in the `PlugState` Durable Object
+  flags and the switch-on cooldown), the `/status` durations and the mark that a
+  reply said there was no Deye data live in the `PlugState` Durable Object
   (binding `PLUG`), which is strongly consistent: KV can serve a value up to
-  ~60 s old elsewhere, which could end the cooldown early or miss a hold. Its
-  first call copies those values from KV once, and every change is still
-  mirrored to KV (never read for these keys), so rolling back to an older
-  version starts from the current state. When an admin's ✅ last ended a
-  cooldown is kept in the object alone: older versions never read it. Each
+  ~60 s old elsewhere, which could end the cooldown early or miss a hold. Each
   write of the desired state or the admin's hold is read back: if the store
   loses values, the run fails with the usual error alert (and a ⛔ press says
   the hold wasn't saved) instead of the cooldown and the hold silently not
@@ -400,7 +396,9 @@ scripts/test-env.sh down              # remove the webhook and delete the Worker
 - Roll back with `npx --no-install wrangler versions list` and
   `npx --no-install wrangler rollback <version-id>`. The `PlugState` Durable
   Object keeps the desired state, the admin hold and the cooldown, so an older
-  version starts from where the guard is now.
+  version starts from where the guard is now. Cloudflare refuses a rollback past
+  a Durable Object class change, so versions from before `PlugState` (2026-11-05)
+  can't be restored this way.
 - Remove production with `npx --no-install wrangler delete` and
   `npx --no-install wrangler kv namespace delete --namespace-id <id>`; remove
   the test environment with `scripts/test-env.sh down`. Once production is gone
@@ -473,8 +471,10 @@ npx --no-install markdownlint-cli2
   Deye Cloud serves delayed data (4–5 minutes old on 2026-12-05) it takes
   longer, and readings up to `MAX_DATA_AGE_SECONDS` (7 minutes) old are still
   used.
-- It controls one plug. It does not manage the inverter, the battery or any
-  other load, and it is not a substitute for the inverter's own protection.
+- It controls one plug with a single relay (relay 0 is fixed in the code, so a
+  multi-relay Shelly needs a code change). It does not manage the inverter, the
+  battery or any other load, and it is not a substitute for the inverter's own
+  protection.
 
 ## Documentation
 

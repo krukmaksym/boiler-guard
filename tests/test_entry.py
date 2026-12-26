@@ -73,10 +73,8 @@ class FakeStorage(FakeKV):
 class FakeNamespace:
     """A Durable Object namespace binding running the real PlugState on FakeStorage."""
 
-    def __init__(self, data=None, kv=None, migrated=True):
+    def __init__(self, data=None, kv=None):
         self.data = dict(data or {})
-        if migrated:
-            self.data[entry.MIGRATED_KEY] = "1"
         ctx = types.SimpleNamespace(storage=FakeStorage())
         ctx.storage.data = self.data
         self.object = entry.PlugState(ctx, types.SimpleNamespace(STATE=kv))
@@ -115,7 +113,7 @@ class EntryTestCase(unittest.IsolatedAsyncioTestCase):
 
     def worker(self, state=None, prod_state=None, plug=logic.OFF, voltage=230.0):
         kv_data, plug_data = split_state(state)
-        env = types.SimpleNamespace(STATE=FakeKV(kv_data), SHELLY_CHANNEL="0", **SECRETS, **VOLTS)
+        env = types.SimpleNamespace(STATE=FakeKV(kv_data), **SECRETS, **VOLTS)
         env.PLUG = FakeNamespace(plug_data, kv=env.STATE)
         if prod_state is not None:
             env.PROD_PLUG = FakeNamespace(prod_state)
@@ -128,7 +126,7 @@ class EntryTestCase(unittest.IsolatedAsyncioTestCase):
         async def read(secrets):
             return shelly_status(self.plug == logic.ON, self.power, self.energy)
 
-        async def switch(secrets, channel, turn):
+        async def switch(secrets, turn):
             self.switched.append(turn)
             self.plug = turn
 
@@ -811,7 +809,7 @@ class VoltageCooldownTest(EntryTestCase):
             await worker.check({}, [], {})
             self.at(worker, 207.0, 3)  # the next run has nothing to clear
             await worker.check({}, [], {})
-        # The held jump goes from the Durable Object alone (no KV mirror), once.
+        # The held jump goes straight from the Durable Object, once.
         self.assertEqual(
             [call.args[0] for call in delete.call_args_list],
             [entry.ON_PENDING_KEY, entry.ON_PENDING_KEY],
@@ -830,13 +828,6 @@ class VoltageCooldownTest(EntryTestCase):
         self.assertIn("wait saved by an older version: counting from this upload", lines)
         self.assertFalse([line for line in lines if "inf" in line])
         self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[3], 1_800_000_000.0)
-
-    async def test_count_updates_skip_the_kv_mirror(self):
-        worker = await self.low_voltage_off()
-        await self.fill(worker, 230.0, 1, 4)
-        self.assertEqual(logic.parse_pending(worker.plug_data[entry.ON_PENDING_KEY])[2], 180)
-        mirrored = logic.parse_pending(worker.env.STATE.data[entry.ON_PENDING_KEY])
-        self.assertEqual(mirrored[2], 0)  # written once, when the wait began
 
     async def test_status_shows_the_wait(self):
         worker = await self.low_voltage_off()
@@ -865,30 +856,29 @@ class PlugStateTest(EntryTestCase):
         self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
         self.assertEqual(worker.plug_data[entry.MODE_KEY], logic.OFF)
         self.assertIn(entry.VERIFY_OFF_KEY, worker.plug_data)
-        for key in (entry.DESIRED_KEY, entry.MODE_KEY, entry.VERIFY_OFF_KEY):  # mirrored for a rollback
-            self.assertEqual(worker.env.STATE.data[key], worker.plug_data[key])
         self.assertEqual(set(worker.env.PLUG.names), {entry.PLUG_OBJECT_NAME})
+        await self.wait_and_clear(worker)
+        self.assertFalse(entry.PLUG_KEYS & worker.env.STATE.data.keys())
 
-    async def test_first_call_copies_the_kv_values_once(self):
-        kv = FakeKV(
-            {
-                entry.DESIRED_KEY: entry.HELD_ON,
-                entry.MODE_KEY: logic.OFF,
-                entry.VERIFY_OFF_KEY: "1",
-                entry.TOKEN_KEY: "not-plug-state",
-            }
-        )
-        namespace = FakeNamespace(kv=kv, migrated=False)
-        store = namespace.get(namespace.idFromName("plug"))
-        self.assertEqual(await store.get_value(entry.DESIRED_KEY), entry.HELD_ON)
-        self.assertEqual(await store.get_value(entry.MODE_KEY), logic.OFF)
-        self.assertEqual(await store.get_value(entry.VERIFY_OFF_KEY), "1")
-        self.assertIn(entry.VERIFY_OFF_KEY + entry.EXPIRES_SUFFIX, namespace.data)  # window restarts
-        self.assertNotIn(entry.TOKEN_KEY, namespace.data)
-        self.assertEqual(kv.data[entry.DESIRED_KEY], entry.HELD_ON)  # KV kept for a rollback
-        await store.put_value(entry.DESIRED_KEY, logic.ON)
-        kv.data[entry.DESIRED_KEY] = logic.OFF
-        self.assertEqual(await store.get_value(entry.DESIRED_KEY), logic.ON)  # copied only once
+    async def wait_and_clear(self, worker):
+        """A cooldown wait begins (its keys are written), then a dip clears it."""
+        worker.deye_reading.return_value = logic.Reading(230.0, soc=80.0, load=0.0)
+        await worker.check({}, [], {})
+        self.assertIn(entry.ON_PENDING_KEY, worker.plug_data)
+        self.assertNotIn(entry.ON_PENDING_KEY, worker.env.STATE.data)
+        worker.deye_reading.return_value = logic.Reading(190.0, soc=80.0, load=0.0)
+        await worker.check({}, [], {})
+        self.assertNotIn(entry.ON_PENDING_KEY, worker.plug_data)
+
+    async def test_a_new_object_ignores_plug_values_left_in_kv(self):
+        """Older versions kept the plug state in KV: what they left there is stale, and
+        must not become the state of a new object (the test Worker gets one every time)."""
+        kv = FakeKV({entry.DESIRED_KEY: entry.HELD_ON, entry.MODE_KEY: logic.OFF})
+        namespace = FakeNamespace(kv=kv)
+        store = namespace.get("plug")
+        self.assertEqual(await store.get_value(entry.DESIRED_KEY), "")
+        self.assertEqual(await store.get_value(entry.MODE_KEY), "")
+        self.assertEqual(namespace.data, {})
 
     async def test_values_expire_like_kv_ttl(self):
         namespace = FakeNamespace()
@@ -911,22 +901,6 @@ class PlugStateTest(EntryTestCase):
             with self.assertRaises(ValueError):
                 await call
 
-    async def test_kv_mirror_follows_deletes_without_extra_writes(self):
-        worker = self.worker({entry.ON_PENDING_KEY: "123"})
-        worker.env.STATE.data[entry.ON_PENDING_KEY] = "123"
-        await worker.clear_on_pending()
-        self.assertNotIn(entry.ON_PENDING_KEY, worker.plug_data)
-        self.assertNotIn(entry.ON_PENDING_KEY, worker.env.STATE.data)
-        worker.env.STATE.delete = mock.AsyncMock()
-        await worker.clear_on_pending()  # nothing to clear: no KV write
-        worker.env.STATE.delete.assert_not_awaited()
-
-    async def test_a_failed_kv_mirror_does_not_break_the_run(self):
-        worker = self.worker({entry.DESIRED_KEY: logic.ON}, plug=logic.ON, voltage=0.0)
-        worker.env.STATE.put = mock.AsyncMock(side_effect=OSError("kv down"))
-        await worker.check({}, [], {})
-        self.assertEqual(worker.plug_data[entry.DESIRED_KEY], entry.COOLDOWN_OFF)
-
     async def test_deleting_a_missing_key_writes_nothing(self):
         namespace = FakeNamespace()
         store = namespace.get("plug")
@@ -937,14 +911,6 @@ class PlugStateTest(EntryTestCase):
         namespace.data[entry.ON_PENDING_KEY] = "123"
         self.assertEqual(await store.delete_value(entry.ON_PENDING_KEY), "123")  # the deleted value
         storage.delete.assert_awaited_once_with(entry.ON_PENDING_KEY)
-
-    async def test_the_migrated_flag_is_read_once(self):
-        namespace = FakeNamespace()
-        store = namespace.get("plug")
-        await store.get_value(entry.DESIRED_KEY)
-        del namespace.data[entry.MIGRATED_KEY]  # would re-copy from KV if read again
-        await store.get_value(entry.DESIRED_KEY)
-        self.assertNotIn(entry.MIGRATED_KEY, namespace.data)
 
     def losing_reads(self, worker):
         """A store whose writes succeed but whose reads come back empty."""
@@ -1711,7 +1677,7 @@ class ConfigCheckTest(EntryTestCase):
                 await worker.check({}, [], {})
 
     async def test_a_bad_number_names_its_variable(self):
-        for name in ("OFF_VOLTAGE", "SHELLY_CHANNEL", "BLIND_OFF_SECONDS", "MAX_DATA_AGE_SECONDS"):
+        for name in ("OFF_VOLTAGE", "BLIND_OFF_SECONDS", "MAX_DATA_AGE_SECONDS"):
             worker = self.worker()
             setattr(worker.env, name, "abc")
             worker.deye_latest = mock.AsyncMock(return_value={})
@@ -1957,7 +1923,7 @@ class ShellyPacingTest(EntryTestCase):
         worker = self.worker({entry.VERIFY_OFF_KEY: "1", entry.MODE_KEY: logic.OFF})
         worker.shelly_status = mock.AsyncMock(side_effect=logic.ApiError("Shelly down"))
         run = {}
-        await worker.enforce_hold(SECRETS, 0, run)
+        await worker.enforce_hold(SECRETS, run)
         self.assertIn("plug", run)  # so a status reply this run waits before calling again
 
 
@@ -1969,8 +1935,8 @@ class ShellyRequestTest(EntryTestCase):
         self.enterContext(mock.patch.object(entry, "http_json", self.http))
         return entry.Default(None, types.SimpleNamespace())
 
-    def switch(self, answer, channel, turn):
-        return self.worker(answer).shelly_switch(SECRETS, channel, turn)
+    def switch(self, answer, turn):
+        return self.worker(answer).shelly_switch(SECRETS, turn)
 
     def read(self, answer):
         return self.worker(answer).shelly_status(SECRETS)
@@ -1980,7 +1946,7 @@ class ShellyRequestTest(EntryTestCase):
         return url, kwargs
 
     async def test_a_switch_goes_to_the_v2_api_as_json(self):
-        self.assertIsNone(await self.switch((200, None), "0", logic.ON))  # v2 answers 200 with no body
+        self.assertIsNone(await self.switch((200, None), logic.ON))  # v2 answers 200 with no body
         url, kwargs = self.sent()
         self.assertEqual(url, "https://shelly-1-eu.shelly.cloud/v2/devices/api/set/switch")
         self.assertNotIn("auth_key", url)  # the key stays out of URLs
@@ -1991,13 +1957,13 @@ class ShellyRequestTest(EntryTestCase):
         )
 
     async def test_switching_off_sends_on_false(self):
-        await self.switch((200, None), 0, logic.OFF)
+        await self.switch((200, None), logic.OFF)
         self.assertIs(json.loads(self.sent()[1]["body"])["on"], False)
 
     async def test_a_failed_switch_raises_with_shellys_error_code(self):
         answer = (400, {"error": "DEVICE_OFFLINE", "data": {"messages": ["offline"]}})
         with self.assertRaisesRegex(logic.ApiError, r"HTTP 400, DEVICE_OFFLINE"):
-            await self.switch(answer, 0, logic.ON)
+            await self.switch(answer, logic.ON)
         self.assertEqual(self.http.await_count, 1)
 
     async def test_a_status_read_goes_to_the_v2_api_as_json(self):
