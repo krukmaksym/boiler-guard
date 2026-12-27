@@ -6,6 +6,6 @@
     "wrangler": "4.173.1"
   },
   "devDependencies": {
-    "markdownlint-cli2": "0.24.2"
+    "markdownlint-cli2": "0.25.0"
   }
 }
